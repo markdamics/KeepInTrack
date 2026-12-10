@@ -1,0 +1,19 @@
+[package]
+name = "keepintrack"
+version = "0.1.0"
+edition = "2024"
+description = "A terminal to-do tree for your projects"
+license = "MIT"
+
+[[bin]]
+name = "kit"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1.0.105"
+chrono = { version = "0.4.45", features = ["serde"] }
+dirs = "7.0.0"
+ratatui = "0.30.2"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+unicode-width = "0.2.3"
