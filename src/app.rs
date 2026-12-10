@@ -91,6 +91,8 @@ pub struct Row {
     /// For each ancestor below the top level: whether a guide line continues past it.
     pub guides: Vec<bool>,
     pub last: bool,
+    /// The 1-based position of a top-level item; `None` for sub-items.
+    pub number: Option<usize>,
 }
 
 pub struct App {
@@ -675,6 +677,7 @@ fn walk(p: &Project, parent: Option<u64>, depth: usize, guides: &[bool], out: &m
             depth,
             guides: guides.to_vec(),
             last,
+            number: (depth == 0).then_some(i + 1),
         });
         if !k.collapsed {
             let mut g = guides.to_vec();

@@ -788,7 +788,12 @@ fn draw_tree_row(
         }
     };
 
-    let mut prefix = String::new();
+    // Pad to the widest top-level number, so every row lines up.
+    let num_w = p.children(None).count().to_string().len();
+    let mut prefix = match row.number {
+        Some(n) => format!("{n:>num_w$}. "),
+        None => " ".repeat(num_w + 2),
+    };
     if row.depth > 0 {
         for g in &row.guides {
             prefix.push_str(if *g { "|  " } else { "   " });
