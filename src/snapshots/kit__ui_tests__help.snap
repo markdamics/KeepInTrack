@@ -1,0 +1,34 @@
+---
+source: src/ui_tests.rs
+expression: "screen(&mut f.app, 100, 30)"
+---
++-- ~/code/acme-store -----------------------------------------------------------------------------+
+| [Acme Store]  Mobile App  Website  Home Server                           ###.........  21%  4/19 |
++----------------------------------------------------------+---------------------------------------+
+| TREE            +-- help ------------------------------------------------------+                 |
+|  #1 (~) [BUG] Ch|                                                              | with an         |
+|  #2 |- (x) [TSK]| j k / arrows     move the selection                          |                 |
+|  #3 |- (~) [TSK]| enter / h l      fold or unfold sub-items                    |---------------  |
+|  #4 `- ( ) [TSK]| a                add an item after the selected one          |                 |
+|  #5 (~) [FTR] Da| s                add a sub-item (tab: change its type)       |                 |
+|  #6 |- (x) [TSK]| e                edit title and notes                        |                 |
+|  #7 |- (~) [TSK]| t                change the type                             | 12 days ago     |
+|  #8 `- ( ) [TSK]| space            mark done / not done                        | 5 minutes ago   |
+|  #9 ( ) [FTR] Ex| w                mark doing / not doing                      |                 |
+| #12 ( ) [BUG] * | p                pin / unpin (kit next picks it first)       |                 |
+| #13 `- ( ) [TSK]| d                delete the item and its sub-items           |hat expire       |
+| #14 ( ) [CHR] Up| u                undo the last change                        |mpares dates     |
+| #15 |- (x) [TSK]| J / K            move down / up among siblings               |                 |
+| #16 `- ( ) [TSK]| > / shift+right  indent: under the item above                |                 |
+| #17 ( ) [TSK] Up| < / shift+left   outdent: next to its parent                 |                 |
+| #18 (x) [TSK] Se| /                search titles and notes (#12 finds an id)   |oing  ( ) 1 todo |
+| #19 ( ) [NTE] As| H                hide / show done items                      |3%  1/3          |
+|                 | tab / shift+tab  next / previous project                     |                 |
+|                 | esc              clear the search, or back to all projects   |                 |
+|                 | q / ctrl+c       quit                                        |                 |
+|                 |                                                              |                 |
+|                 +--------------------------------------------------------------+                 |
+|                                                          |                                       |
++----------------------------------------------------------+---------------------------------------+
+| a add  s sub-item  e edit  space done  w doing  / search  H hide done  u undo  ? help  q quit    |
++--------------------------------------------------------------------------------------------------+

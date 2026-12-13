@@ -3,6 +3,8 @@
 //! Colours are only the terminal's own: its default foreground and background, its 8 ANSI
 //! colours, and bold, dim and reverse. Nothing sets an RGB value or a background, so the app
 //! follows whatever palette the terminal uses.
+//!
+//! Lines are ASCII (`+-|`) unless Unicode box drawing is turned on (`--unicode`).
 
 use ratatui::Frame;
 use ratatui::buffer::Buffer;
@@ -12,7 +14,10 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::Clear;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-use crate::app::{App, Mode, Prompt, Row, Screen, TypeChoice, display_path};
+use std::cell::Cell;
+
+use crate::anim::{Effect, ease_out, hash};
+use crate::app::{App, Focus, Mode, Prompt, Row, Screen, TypeChoice, display_path};
 use crate::model::{Item, Kind, Project, Status, Tally, ago};
 use crate::picker::EntryKind;
 use crate::textarea::TextArea;
@@ -32,6 +37,66 @@ const BANNER: [&str; 5] = [
 ];
 const CARD_W: u16 = 31;
 
+/// The characters lines are drawn with.
+struct Glyphs {
+    /// Corners: top left, top right, bottom left, bottom right.
+    corners: [char; 4],
+    h: char,
+    v: char,
+    /// Where a separator meets the frame: left, right, top, bottom.
+    joins: [char; 4],
+    /// A selected card's box: corners, then horizontal.
+    heavy: [char; 5],
+    /// Tree guides: a line going on, a middle child, the last child.
+    guide: &'static str,
+    tee: &'static str,
+    elbow: &'static str,
+}
+
+const ASCII: Glyphs = Glyphs {
+    corners: ['+'; 4],
+    h: '-',
+    v: '|',
+    joins: ['+'; 4],
+    heavy: ['#', '#', '#', '#', '='],
+    guide: "|  ",
+    tee: "|- ",
+    elbow: "`- ",
+};
+
+const UNICODE: Glyphs = Glyphs {
+    corners: ['\u{250c}', '\u{2510}', '\u{2514}', '\u{2518}'],
+    h: '\u{2500}',
+    v: '\u{2502}',
+    joins: ['\u{251c}', '\u{2524}', '\u{252c}', '\u{2534}'],
+    heavy: ['\u{250f}', '\u{2513}', '\u{2517}', '\u{251b}', '\u{2501}'],
+    guide: "\u{2502}  ",
+    tee: "\u{251c}\u{2500} ",
+    elbow: "\u{2514}\u{2500} ",
+};
+
+thread_local! {
+    static USE_UNICODE: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Draws lines with Unicode box characters instead of ASCII (on this thread).
+pub fn set_unicode(on: bool) {
+    USE_UNICODE.with(|u| u.set(on));
+}
+
+fn g() -> &'static Glyphs {
+    if USE_UNICODE.with(|u| u.get()) {
+        &UNICODE
+    } else {
+        &ASCII
+    }
+}
+
+/// A horizontal rule `w` columns wide.
+fn rule(w: usize) -> String {
+    g().h.to_string().repeat(w)
+}
+
 fn kind_style(k: Kind) -> Style {
     let c = match k {
         Kind::Bug => Color::Red,
@@ -46,13 +111,13 @@ fn kind_style(k: Kind) -> Style {
 pub fn draw(f: &mut Frame, app: &mut App) {
     let area = f.area();
     if area.width < 40 || area.height < 12 {
-        f.buffer_mut().set_stringn(
-            0,
-            0,
-            "Make the terminal larger (40x12 at least).",
-            area.width as usize,
-            PLAIN,
-        );
+        let msg = "Make the terminal larger (40x12 at least).";
+        for (y, line) in wrap(msg, area.width as usize).iter().enumerate() {
+            if y < area.height as usize {
+                f.buffer_mut()
+                    .set_stringn(0, y as u16, line, area.width as usize, PLAIN);
+            }
+        }
         return;
     }
     match app.screen {
@@ -72,24 +137,33 @@ pub fn draw(f: &mut Frame, app: &mut App) {
 
 /// The outer frame, with an optional muted note in its top border: `+-- ~/code/shop ---+`.
 fn frame_box(buf: &mut Buffer, r: Rect, note: &str) {
-    box_chars(buf, r, MUTED, '+', '-', '|');
+    box_chars(buf, r, MUTED, false);
     let max = r.width.saturating_sub(8) as usize;
     if !note.is_empty() && max >= 8 {
         buf.set_string(r.x + 3, r.y, format!(" {} ", fit(note, max - 2)), MUTED);
     }
 }
 
-fn box_chars(buf: &mut Buffer, r: Rect, style: Style, corner: char, h: char, v: char) {
+/// A box around `r`; `heavy` for the selected card.
+fn box_chars(buf: &mut Buffer, r: Rect, style: Style, heavy: bool) {
     if r.width < 2 || r.height < 2 {
         return;
     }
+    let gl = g();
+    let (corners, h, v) = if heavy {
+        let [a, b, c, d, h] = gl.heavy;
+        // ASCII keeps `|` sides on the selected card; Unicode uses heavy ones.
+        let v = if h == '=' { gl.v } else { '\u{2503}' };
+        ([a, b, c, d], h, v)
+    } else {
+        (gl.corners, gl.h, gl.v)
+    };
     let (x1, y1) = (r.right() - 1, r.bottom() - 1);
     let hs: String = std::iter::repeat_n(h, (r.width - 2) as usize).collect();
-    let c = corner.to_string();
-    for y in [r.y, y1] {
-        buf.set_string(r.x, y, &c, style);
+    for (y, l, rr) in [(r.y, corners[0], corners[1]), (y1, corners[2], corners[3])] {
+        buf.set_string(r.x, y, l.to_string(), style);
         buf.set_string(r.x + 1, y, &hs, style);
-        buf.set_string(x1, y, &c, style);
+        buf.set_string(x1, y, rr.to_string(), style);
     }
     for y in r.y + 1..y1 {
         buf.set_string(r.x, y, v.to_string(), style);
@@ -99,9 +173,10 @@ fn box_chars(buf: &mut Buffer, r: Rect, style: Style, corner: char, h: char, v: 
 
 /// A full-width `+-----+` across the frame at row `y`.
 fn hsep(buf: &mut Buffer, r: Rect, y: u16) {
-    buf.set_string(r.x, y, "+", MUTED);
-    buf.set_string(r.x + 1, y, "-".repeat((r.width - 2) as usize), MUTED);
-    buf.set_string(r.right() - 1, y, "+", MUTED);
+    let gl = g();
+    buf.set_string(r.x, y, gl.joins[0].to_string(), MUTED);
+    buf.set_string(r.x + 1, y, rule((r.width - 2) as usize), MUTED);
+    buf.set_string(r.right() - 1, y, gl.joins[1].to_string(), MUTED);
 }
 
 /// Writes spans from `x`, clipped at `max_x`. Returns where it stopped.
@@ -186,6 +261,94 @@ fn tag(k: Kind) -> Span<'static> {
     Span::styled(format!("[{}]", k.tag()), kind_style(k))
 }
 
+/// A progress bar `w` cells wide, filled to `frac` (0 to 1). Unicode bars fill in eighths,
+/// so a moving bar glides instead of jumping a cell at a time.
+fn bar(frac: f64, w: usize) -> Vec<Span<'static>> {
+    let frac = frac.clamp(0.0, 1.0);
+    let green = Style::new().fg(Color::Green);
+    let (filled, empty) = if USE_UNICODE.with(|u| u.get()) {
+        const PARTS: [char; 7] = [
+            '\u{258f}', '\u{258e}', '\u{258d}', '\u{258c}', '\u{258b}', '\u{258a}', '\u{2589}',
+        ];
+        let eighths = (frac * w as f64 * 8.0).round() as usize;
+        let mut filled = "\u{2588}".repeat(eighths / 8);
+        if !eighths.is_multiple_of(8) && eighths / 8 < w {
+            filled.push(PARTS[eighths % 8 - 1]);
+        }
+        let used = filled.chars().count();
+        (filled, "\u{2591}".repeat(w.saturating_sub(used)))
+    } else {
+        let full = (frac * w as f64).round() as usize;
+        ("#".repeat(full), ".".repeat(w - full))
+    };
+    vec![Span::styled(filled, green), Span::styled(empty, MUTED)]
+}
+
+/// `[bar]  33%  1/3`, with the bar and the percentage at `shown` (moving towards the tally).
+fn progress(t: &Tally, shown: f64, w: usize) -> Vec<Span<'static>> {
+    let mut v = bar(shown, w);
+    v.push(Span::styled(
+        // Floored like `Tally::percent`, so 5/8 reads 62% everywhere.
+        format!(" {:>3}%", (shown * 100.0 + 1e-9).floor() as usize),
+        BOLD,
+    ));
+    v.push(Span::styled(format!("  {}/{}", t.done, t.total()), MUTED));
+    v
+}
+
+fn frac(t: &Tally) -> f64 {
+    if t.total() == 0 {
+        0.0
+    } else {
+        t.done as f64 / t.total() as f64
+    }
+}
+
+/// A band of `color` running across the row from left to right, `t` of the way.
+fn sweep(buf: &mut Buffer, x0: u16, max_x: u16, y: u16, color: Color, t: f64) {
+    let w = (max_x - x0) as f64;
+    let band = 10.0;
+    let head = -band + (w + band * 2.0) * t;
+    for x in x0..max_x {
+        let d = head - (x - x0) as f64;
+        if (0.0..band).contains(&d) {
+            let mut style = Style::new().fg(color).add_modifier(Modifier::REVERSED);
+            if d < 1.0 {
+                style = style.add_modifier(Modifier::BOLD);
+            }
+            buf[(x, y)].set_style(style);
+        }
+    }
+}
+
+/// Sparkles twinkling in the blank cells of a row, thinning out as `t` goes to 1.
+fn sparkle(buf: &mut Buffer, x0: u16, max_x: u16, y: u16, t: f64, elapsed_ms: u64) {
+    let chars: [&str; 4] = if USE_UNICODE.with(|u| u.get()) {
+        ["\u{2726}", "\u{2727}", "\u{00b7}", "*"]
+    } else {
+        ["*", "+", ".", "'"]
+    };
+    const COLORS: [Color; 4] = [Color::Yellow, Color::Green, Color::Magenta, Color::Cyan];
+    let frame = elapsed_ms / 70;
+    let density = 4 + (t * 16.0) as u64;
+    // Only in open space: a blank cell between blanks, never the gap between two words.
+    let blank: Vec<bool> = (x0..max_x).map(|x| buf[(x, y)].symbol() == " ").collect();
+    for x in x0..max_x {
+        let i = (x - x0) as usize;
+        let open = |j: Option<usize>| j.is_none_or(|j| blank.get(j).copied().unwrap_or(true));
+        if !blank[i] || !open(i.checked_sub(1)) || !open(Some(i + 1)) {
+            continue;
+        }
+        let h = hash(x as u64, y as u64, frame);
+        if h.is_multiple_of(density) {
+            let style = Style::new()
+                .fg(COLORS[((h >> 8) % 4) as usize])
+                .add_modifier(Modifier::BOLD);
+            buf.set_string(x, y, chars[((h >> 16) % 4) as usize], style);
+        }
+    }
+}
+
 fn percent(t: &Tally) -> Vec<Span<'static>> {
     vec![
         Span::styled(format!("{:>3}%", t.percent()), BOLD),
@@ -214,13 +377,21 @@ fn draw_footer(
     max_x: u16,
     keys: &[(&'static str, &'static str)],
 ) {
+    let typed = app.anims.t(|e| matches!(e, Effect::Typewriter));
     let buf = f.buffer_mut();
     if let Some((msg, err)) = &app.message {
+        let shown: String = match typed {
+            Some(t) => {
+                let n = (msg.chars().count() as f64 * t).ceil() as usize;
+                msg.chars().take(n).collect()
+            }
+            None => msg.clone(),
+        };
         put(
             buf,
             x,
             y,
-            &[Span::styled(msg.clone(), if *err { ERROR } else { BOLD })],
+            &[Span::styled(shown, if *err { ERROR } else { BOLD })],
             max_x,
         );
         if !matches!(app.mode, Mode::Input { .. }) {
@@ -231,6 +402,7 @@ fn draw_footer(
         Mode::Input { prompt, field } => {
             let mut spans = match prompt {
                 Prompt::RenameProject => vec![Span::styled("Rename to: ", BOLD)],
+                Prompt::Search => vec![Span::styled("Search: ", BOLD)],
                 Prompt::NewItem { kind, parent, .. } => {
                     let mut s = vec![Span::styled("New ", BOLD), tag(*kind)];
                     let parent = parent.and_then(|p| app.project().and_then(|pr| pr.get(p)));
@@ -341,13 +513,32 @@ fn draw_overview(f: &mut Frame, app: &mut App) {
     );
     if big {
         let sx = inner_x + BANNER[0].len() as u16 + 4;
+        // On start, the banner is drawn from left to right behind a bright edge.
+        let reveal = app
+            .anims
+            .t(|e| matches!(e, Effect::Banner))
+            .map(|t| (ease_out(t) * (BANNER[0].len() + 4) as f64) as usize);
         for (i, line) in BANNER.iter().enumerate() {
-            buf.set_string(inner_x, y + i as u16, line, KEY);
+            for (col, ch) in line.chars().enumerate() {
+                let style = match reveal {
+                    Some(r) if col >= r => continue,
+                    Some(r) if col + 2 >= r => {
+                        Style::new().fg(Color::Yellow).add_modifier(Modifier::BOLD)
+                    }
+                    _ => KEY,
+                };
+                buf.set_string(inner_x + col as u16, y + i as u16, ch.to_string(), style);
+            }
         }
         put(buf, sx, y, &[stats_projects], inner_r);
         put(buf, sx, y + 1, &[stats_items], inner_r);
+        let room = inner_r.saturating_sub(sx + 1) as usize;
         let mut p = vec![Span::raw(" ")];
-        p.extend(percent(&total));
+        if room >= 22 {
+            p.extend(progress(&total, frac(&total), (room - 14).min(20)));
+        } else {
+            p.extend(percent(&total));
+        }
         put(buf, sx, y + 3, &p, inner_r);
         y += 5;
     } else {
@@ -409,108 +600,115 @@ fn draw_overview(f: &mut Frame, app: &mut App) {
     } else {
         for (slot, i) in (app.card_scroll..n.min(app.card_scroll + fits)).enumerate() {
             let x = inner_x + 1 + slot as u16 * (CARD_W + 1);
-            draw_card(
-                buf,
-                Rect::new(x, y, CARD_W, 7),
-                &app.projects[i],
-                i == app.current,
-            );
+            let p = &app.projects[i];
+            let shown = app.anims.bar_value(&p.id, None, frac(&p.tally()));
+            let card = Rect::new(x, y, CARD_W, 7);
+            draw_card(buf, card, p, i == app.current, shown);
+            for fr in app.anims.frames(
+                |e| matches!(e, Effect::Sparkle { project, item: None } if *project == p.id),
+            ) {
+                sparkle(
+                    buf,
+                    card.x + 1,
+                    card.right() - 1,
+                    card.y + 1,
+                    fr.t,
+                    fr.elapsed_ms,
+                );
+            }
         }
     }
     y += 7;
     hsep(buf, r, y);
     y += 1;
 
-    // Open bugs across every project.
-    let bugs: Vec<(&Project, &Item)> = app
-        .projects
-        .iter()
-        .flat_map(|p| {
-            p.items
-                .iter()
-                .filter(|i| i.kind == Kind::Bug && i.status != Status::Done)
-                .map(move |i| (p, i))
-        })
-        .collect();
+    // Items in progress, then open bugs, across every project.
+    let (doing, bugs) = app.overview_list();
     let list_end = footer_y - 1;
     if y < list_end {
-        put(
-            buf,
-            inner_x,
-            y,
-            &[Span::styled(format!(" OPEN BUGS ({})", bugs.len()), BOLD)],
-            inner_r,
-        );
-        y += 1;
-        let room = (list_end - y) as usize;
         let width = (inner_r - inner_x) as usize;
-        let right_w = 12;
-        let proj_w = (width / 4).clamp(10, 24);
-        let title_w = width.saturating_sub(right_w + proj_w + 10);
-        if bugs.is_empty() && room > 0 {
-            put(
-                buf,
-                inner_x,
-                y,
-                &[Span::styled(" No open bugs.", MUTED)],
-                inner_r,
-            );
-        }
-        for (k, (p, bug)) in bugs.iter().enumerate().take(room) {
-            let row = y + k as u16;
-            if k + 1 == room && bugs.len() > room {
-                put(
-                    buf,
-                    inner_x,
-                    row,
-                    &[Span::styled(
-                        format!(" … and {} more", bugs.len() - k),
-                        MUTED,
-                    )],
-                    inner_r,
-                );
-                break;
+        let list_sel = (app.focus == Focus::List).then_some(app.list_sel);
+        // Share the room: each section gets what it needs, bugs first in line for the rest.
+        let room = (list_end - y) as usize;
+        let want_doing = doing.len().max(1) + 1;
+        let doing_room = if bugs.is_empty() {
+            room
+        } else {
+            want_doing.min(room.saturating_sub(3).max(room / 2))
+        };
+        let sections = [
+            (
+                "IN PROGRESS",
+                "Nothing in progress: press w on an item.",
+                &doing,
+                0,
+                doing_room,
+            ),
+            (
+                "OPEN BUGS",
+                "No open bugs.",
+                &bugs,
+                doing.len(),
+                room - doing_room,
+            ),
+        ];
+        for (title, empty, entries, offset, room) in sections {
+            if room == 0 {
+                continue;
             }
             put(
                 buf,
                 inner_x,
-                row,
-                &[
-                    Span::raw(" "),
-                    tag(Kind::Bug),
-                    Span::raw(" "),
-                    Span::raw(fit(&bug.title, title_w)),
-                ],
+                y,
+                &[Span::styled(format!(" {title} ({})", entries.len()), BOLD)],
                 inner_r,
             );
-            let px = inner_x + (8 + title_w + 2) as u16;
-            put(
-                buf,
-                px,
-                row,
-                &[Span::styled(fit(&p.name, proj_w), MUTED)],
-                inner_r,
-            );
-            let t = p.tally_children(Some(bug.id));
-            let right = if t.total() > 0 {
-                vec![
-                    Span::styled(format!("{:>3}%", t.percent()), BOLD),
-                    Span::styled(format!("  {}/{}", t.done, t.total()), MUTED),
-                ]
-            } else {
-                vec![Span::styled(
-                    format!("{} {}", bug.status.icon(), bug.status.word()),
-                    MUTED,
-                )]
-            };
-            let rw: usize = right.iter().map(|s| s.width()).sum();
-            put(
-                buf,
-                inner_r.saturating_sub(rw as u16 + 4),
-                row,
-                &right,
-                inner_r,
-            );
+            let lines = room - 1;
+            if entries.is_empty() && lines > 0 {
+                put(
+                    buf,
+                    inner_x,
+                    y + 1,
+                    &[Span::styled(format!(" {empty}"), MUTED)],
+                    inner_r,
+                );
+            }
+            // Scroll so the selected entry stays in view.
+            let local_sel = list_sel
+                .filter(|s| *s >= offset && *s < offset + entries.len())
+                .map(|s| s - offset);
+            let first = local_sel.map_or(0, |s| (s + 1).saturating_sub(lines));
+            for (k, &(pi, id)) in entries.iter().enumerate().skip(first).take(lines) {
+                let row = y + 1 + (k - first) as u16;
+                if lines > 1
+                    && k + 1 - first == lines
+                    && entries.len() > k + 1
+                    && local_sel != Some(k)
+                {
+                    put(
+                        buf,
+                        inner_x,
+                        row,
+                        &[Span::styled(
+                            format!(" … and {} more", entries.len() - k),
+                            MUTED,
+                        )],
+                        inner_r,
+                    );
+                    break;
+                }
+                draw_list_row(
+                    buf,
+                    &app.projects[pi],
+                    id,
+                    inner_x,
+                    inner_r,
+                    row,
+                    width,
+                    local_sel == Some(k),
+                );
+            }
+            y += room as u16;
         }
     }
 
@@ -523,10 +721,12 @@ fn draw_overview(f: &mut Frame, app: &mut App) {
         inner_r,
         &[
             ("enter", "open"),
+            ("j/k", "items"),
             ("n", "new project"),
             ("r", "rename"),
             ("p", "folder"),
             ("x", "delete"),
+            ("u", "undo"),
             ("tab", "next project"),
             ("?", "help"),
             ("q", "quit"),
@@ -534,11 +734,79 @@ fn draw_overview(f: &mut Frame, app: &mut App) {
     );
 }
 
-fn draw_card(buf: &mut Buffer, r: Rect, p: &Project, selected: bool) {
+/// One line of the start screen's list: `#12 [BUG] title     Project   33%  1/3`.
+#[allow(clippy::too_many_arguments)]
+fn draw_list_row(
+    buf: &mut Buffer,
+    p: &Project,
+    id: u64,
+    x0: u16,
+    max_x: u16,
+    y: u16,
+    width: usize,
+    selected: bool,
+) {
+    let Some(item) = p.get(id) else { return };
+    let style = |s: Style| if selected { PLAIN } else { s };
+    let right_w = 12;
+    let proj_w = (width / 4).clamp(10, 24);
+    let id_txt = format!("#{}", item.id);
+    // The project's column starts at `proj_x`; the title ends two columns before it.
+    let proj_x = width.saturating_sub(right_w + proj_w + 2);
+    let lead = 1 + id_txt.len() + 1 + 6 + if item.pinned { 2 } else { 0 };
+    let title_w = proj_x.saturating_sub(lead + 2);
     if selected {
-        box_chars(buf, r, BOLD, '#', '=', '|');
+        buf.set_string(x0, y, " ".repeat((max_x - x0) as usize), PLAIN);
+    }
+    let mut spans = vec![
+        Span::raw(" "),
+        Span::styled(format!("{id_txt} "), style(MUTED)),
+        Span::styled(
+            format!("[{}]", item.kind.tag()),
+            style(kind_style(item.kind)),
+        ),
+        Span::raw(" "),
+    ];
+    if item.pinned {
+        spans.push(Span::styled("* ", style(BOLD)));
+    }
+    spans.push(Span::raw(fit(&item.title, title_w)));
+    put(buf, x0, y, &spans, max_x);
+    let px = x0 + proj_x as u16;
+    put(
+        buf,
+        px,
+        y,
+        &[Span::styled(fit(&p.name, proj_w), style(MUTED))],
+        max_x,
+    );
+    let t = p.tally_children(Some(item.id));
+    let right = if t.total() > 0 {
+        vec![
+            Span::styled(format!("{:>3}%", t.percent()), style(BOLD)),
+            Span::styled(format!("  {}/{}", t.done, t.total()), style(MUTED)),
+        ]
     } else {
-        box_chars(buf, r, MUTED, '+', '-', '|');
+        vec![Span::styled(
+            format!("{} {}", item.status.icon(), item.status.word()),
+            style(MUTED),
+        )]
+    };
+    let rw: usize = right.iter().map(|s| s.width()).sum();
+    put(buf, max_x.saturating_sub(rw as u16 + 2), y, &right, max_x);
+    if selected {
+        buf.set_style(
+            Rect::new(x0, y, max_x - x0, 1),
+            Style::new().add_modifier(Modifier::REVERSED),
+        );
+    }
+}
+
+fn draw_card(buf: &mut Buffer, r: Rect, p: &Project, selected: bool, shown: f64) {
+    if selected {
+        box_chars(buf, r, BOLD, true);
+    } else {
+        box_chars(buf, r, MUTED, false);
     }
     let (x, max_x) = (r.x + 2, r.right() - 1);
     let w = (max_x - x) as usize;
@@ -578,7 +846,7 @@ fn draw_card(buf: &mut Buffer, r: Rect, p: &Project, selected: bool) {
         cx = put(buf, cx, r.y + 2 + line, &chip, max_x) + 1;
     }
     let mut pct = vec![Span::raw(" ")];
-    pct.extend(percent(&p.tally()));
+    pct.extend(progress(&p.tally(), shown, 10));
     put(buf, x, r.y + 4, &pct, max_x);
     put(
         buf,
@@ -616,9 +884,11 @@ fn draw_project(f: &mut Frame, app: &mut App) {
     let buf = f.buffer_mut();
     frame_box(buf, r, &note);
 
-    // Project tabs, with the open one kept in view.
-    let done = format!("{}/{} done", tally.done, tally.total());
-    let tabs_max = inner_r.saturating_sub(done.len() as u16 + 3);
+    // Project tabs, with the open one kept in view, and the project's progress.
+    let shown = app.anims.bar_value(&project.id, None, frac(&tally));
+    let done = progress(&tally, shown, if inner_w >= 70 { 12 } else { 6 });
+    let done_w = done.iter().map(|s| s.width()).sum::<usize>() as u16;
+    let tabs_max = inner_r.saturating_sub(done_w + 3);
     let names: Vec<String> = app
         .projects
         .iter()
@@ -652,29 +922,41 @@ fn draw_project(f: &mut Frame, app: &mut App) {
             tabs_max,
         );
     }
-    put(
-        buf,
-        inner_r - done.len() as u16 - 1,
-        r.y + 1,
-        &[Span::styled(done, MUTED)],
-        inner_r,
-    );
+    put(buf, inner_r - done_w - 1, r.y + 1, &done, inner_r);
+    for fr in app
+        .anims
+        .frames(|e| matches!(e, Effect::Sparkle { project: p, item: None } if *p == project.id))
+    {
+        sparkle(buf, inner_x, inner_r, r.y + 1, fr.t, fr.elapsed_ms);
+    }
     hsep(buf, r, r.y + 2);
     hsep(buf, r, footer_y - 1);
     if details_w > 0 {
-        buf.set_string(split, r.y + 2, "+", MUTED);
-        buf.set_string(split, footer_y - 1, "+", MUTED);
+        let gl = g();
+        buf.set_string(split, r.y + 2, gl.joins[2].to_string(), MUTED);
+        buf.set_string(split, footer_y - 1, gl.joins[3].to_string(), MUTED);
         for y in r.y + 3..footer_y - 1 {
-            buf.set_string(split, y, "|", MUTED);
+            buf.set_string(split, y, gl.v.to_string(), MUTED);
         }
     }
-    put(
-        buf,
-        inner_x + 1,
-        r.y + 3,
-        &[Span::styled("TREE", BOLD)],
-        split,
-    );
+    let mut head = vec![Span::styled("TREE", BOLD)];
+    if !app.filter.is_empty() {
+        head.push(Span::styled("  search: ", MUTED));
+        head.push(Span::styled(
+            app.filter.clone(),
+            Style::new().fg(Color::Yellow),
+        ));
+        head.push(Span::styled("  (esc clears)", MUTED));
+    }
+    if app.state.hide_done {
+        let hidden = project
+            .items
+            .iter()
+            .filter(|i| i.status == Status::Done)
+            .count();
+        head.push(Span::styled(format!("  {hidden} done hidden"), MUTED));
+    }
+    put(buf, inner_x + 1, r.y + 3, &head, split);
     if details_w > 0 {
         put(
             buf,
@@ -702,7 +984,15 @@ fn draw_project(f: &mut Frame, app: &mut App) {
     app.tree_scroll = app.tree_scroll.min(rows.len().saturating_sub(height));
     let project = &app.projects[app.current];
     let buf = f.buffer_mut();
-    if rows.is_empty() {
+    if rows.is_empty() && !project.items.is_empty() {
+        put(
+            buf,
+            inner_x + 1,
+            top,
+            &[Span::styled("Nothing matches.", MUTED)],
+            split,
+        );
+    } else if rows.is_empty() {
         put(
             buf,
             inner_x + 1,
@@ -722,25 +1012,60 @@ fn draw_project(f: &mut Frame, app: &mut App) {
             split,
         );
     }
-    for (k, row) in rows.iter().skip(app.tree_scroll).take(height).enumerate() {
+    // When a project opens, its rows come in from the top.
+    let cascade = app
+        .anims
+        .t(|e| matches!(e, Effect::Cascade { project: p } if *p == project.id))
+        .map_or(usize::MAX, |t| (ease_out(t) * (height + 1) as f64) as usize);
+    let mut row_y = Vec::new();
+    for (k, row) in rows
+        .iter()
+        .skip(app.tree_scroll)
+        .take(height.min(cascade))
+        .enumerate()
+    {
         let y = top + k as u16;
         let selected = Some(row.id) == app.selected;
-        draw_tree_row(buf, project, row, inner_x, y, split, selected);
+        draw_tree_row(buf, project, row, inner_x, y, split, selected, &app.filter);
+        row_y.push((row.id, y));
+    }
+    // Rows that just changed: a sweep of colour, or sparkles when all under it is done.
+    for fr in app.anims.frames(|e| {
+        matches!(e, Effect::Sweep { project: p, .. } | Effect::Sparkle { project: p, item: Some(_) }
+            if *p == project.id)
+    }) {
+        let id = match fr.effect {
+            Effect::Sweep { item, .. } => *item,
+            Effect::Sparkle { item: Some(i), .. } => *i,
+            _ => continue,
+        };
+        let Some(&(_, y)) = row_y.iter().find(|(r, _)| *r == id) else {
+            continue;
+        };
+        match fr.effect {
+            Effect::Sweep { color, .. } => sweep(buf, inner_x, split, y, *color, fr.t),
+            // The row's own blanks are few, so the rows around it twinkle too.
+            _ => {
+                for sy in y.saturating_sub(1)..=(y + 1).min(footer_y - 2) {
+                    sparkle(buf, inner_x, split, sy, fr.t, fr.elapsed_ms);
+                }
+            }
+        }
     }
     if app.tree_scroll > 0 {
-        buf.set_string(split - 2, top, "^", MUTED);
+        buf.set_string(split - 1, top, "^", MUTED);
     }
     if app.tree_scroll + height < rows.len() {
-        buf.set_string(split - 2, top + height as u16 - 1, "v", MUTED);
+        buf.set_string(split - 1, top + height as u16 - 1, "v", MUTED);
     }
 
     // The details of the selected item, or of the project.
     if details_w > 0 {
         let lines = match app.selected.and_then(|s| project.get(s)) {
-            Some(item) => item_details(project, item, details_w as usize - 2),
+            Some(item) => item_details(app, project, item, details_w as usize - 2),
             None => project_details(project, details_w as usize - 2),
         };
-        for (k, line) in lines.iter().take(height + 1).enumerate() {
+        for (k, line) in lines.iter().take(height).enumerate() {
             put(buf, split + 1, r.y + 4 + k as u16, &line.spans, inner_r);
         }
     }
@@ -755,17 +1080,23 @@ fn draw_project(f: &mut Frame, app: &mut App) {
             ("a", "add"),
             ("s", "sub-item"),
             ("e", "edit"),
-            ("t", "type"),
             ("space", "done"),
             ("w", "doing"),
+            ("/", "search"),
+            ("H", "hide done"),
+            ("u", "undo"),
             ("d", "del"),
+            ("t", "type"),
+            ("p", "pin"),
             ("J/K", "move"),
+            ("</>", "outdent/indent"),
             ("?", "help"),
             ("q", "quit"),
         ],
     );
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_tree_row(
     buf: &mut Buffer,
     p: &Project,
@@ -774,6 +1105,7 @@ fn draw_tree_row(
     y: u16,
     max_x: u16,
     selected: bool,
+    filter: &str,
 ) {
     let Some(item) = p.get(row.id) else { return };
     let done = item.status == Status::Done;
@@ -788,30 +1120,34 @@ fn draw_tree_row(
         }
     };
 
-    // Pad to the widest top-level number, so every row lines up.
-    let num_w = p.children(None).count().to_string().len();
-    let mut prefix = match row.number {
-        Some(n) => format!("{n:>num_w$}. "),
-        None => " ".repeat(num_w + 2),
-    };
+    // The item's id, padded to the widest id so every row lines up.
+    let id_w = p.next_id.saturating_sub(1).max(1).to_string().len() + 1;
+    let id = format!("{:>id_w$} ", format!("#{}", item.id));
+    let gl = g();
+    let mut prefix = String::new();
     if row.depth > 0 {
-        for g in &row.guides {
-            prefix.push_str(if *g { "|  " } else { "   " });
+        for guide in &row.guides {
+            prefix.push_str(if *guide { gl.guide } else { "   " });
         }
-        prefix.push_str(if row.last { "`- " } else { "|- " });
+        prefix.push_str(if row.last { gl.elbow } else { gl.tee });
     }
     let t = p.tally_children(Some(item.id));
+    let ready = p.ready_to_close(item.id);
     let mut right = if t.total() > 0 {
         format!("{}/{}", t.done, t.total())
     } else {
         String::new()
     };
+    if ready {
+        right.push_str(" all done");
+    }
     if item.collapsed && t.total() > 0 {
         right.push_str("  +");
     }
     let x = x0 + 1;
     let room = (max_x - x) as usize;
-    let fixed = prefix.width() + 4 + 6 + right.width() + 2;
+    let pin = if item.pinned { "* " } else { "" };
+    let fixed = id.width() + prefix.width() + 4 + 6 + pin.len() + right.width() + 2;
     let title = fit(&item.title, room.saturating_sub(fixed));
 
     let icon_style = if item.status == Status::Doing {
@@ -819,25 +1155,37 @@ fn draw_tree_row(
     } else {
         PLAIN
     };
-    let spans = [
+    let mut spans = vec![
+        Span::styled(id, style(MUTED)),
         Span::styled(prefix, style(MUTED)),
         Span::styled(format!("{} ", item.status.icon()), style(icon_style)),
         Span::styled(
             format!("[{}] ", item.kind.tag()),
             style(kind_style(item.kind)),
         ),
-        Span::styled(title, style(PLAIN)),
     ];
+    if item.pinned {
+        spans.push(Span::styled(
+            pin,
+            style(Style::new().fg(Color::Yellow).add_modifier(Modifier::BOLD)),
+        ));
+    }
+    spans.extend(highlight(&title, filter, style(PLAIN)));
     if selected {
         buf.set_string(x0, y, " ".repeat((max_x - x0) as usize), PLAIN);
     }
     put(buf, x, y, &spans, max_x);
     if !right.is_empty() {
+        let right_style = if ready {
+            Style::new().fg(Color::Green)
+        } else {
+            MUTED
+        };
         put(
             buf,
             max_x - right.width() as u16 - 1,
             y,
-            &[Span::styled(right, style(MUTED))],
+            &[Span::styled(right, style(right_style))],
             max_x,
         );
     }
@@ -849,13 +1197,55 @@ fn draw_tree_row(
     }
 }
 
+/// The text with each match of the search underlined (any case).
+fn highlight(text: &str, filter: &str, base: Style) -> Vec<Span<'static>> {
+    let needle = filter.to_lowercase();
+    if needle.is_empty() || needle.starts_with('#') {
+        return vec![Span::styled(text.to_string(), base)];
+    }
+    // Work on chars so lowercasing never shifts byte offsets.
+    let chars: Vec<char> = text.chars().collect();
+    let lower: Vec<char> = chars
+        .iter()
+        .map(|c| c.to_lowercase().next().unwrap_or(*c))
+        .collect();
+    let n: Vec<char> = needle.chars().collect();
+    let mut out = Vec::new();
+    let (mut i, mut start) = (0, 0);
+    while i + n.len() <= lower.len() {
+        if lower[i..i + n.len()] == n[..] {
+            if start < i {
+                out.push(Span::styled(
+                    chars[start..i].iter().collect::<String>(),
+                    base,
+                ));
+            }
+            out.push(Span::styled(
+                chars[i..i + n.len()].iter().collect::<String>(),
+                base.add_modifier(Modifier::UNDERLINED | Modifier::BOLD),
+            ));
+            i += n.len();
+            start = i;
+        } else {
+            i += 1;
+        }
+    }
+    if start < chars.len() {
+        out.push(Span::styled(
+            chars[start..].iter().collect::<String>(),
+            base,
+        ));
+    }
+    out
+}
+
 fn field(name: &'static str, value: Vec<Span<'static>>) -> Line<'static> {
     let mut spans = vec![Span::styled(format!("  {name:<9}"), MUTED)];
     spans.extend(value);
     Line::from(spans)
 }
 
-fn tally_lines(t: &Tally, w: usize) -> Vec<Line<'static>> {
+fn tally_lines(t: &Tally, w: usize, shown: f64) -> Vec<Line<'static>> {
     let (done, doing, todo) = if w >= 36 {
         (" done", " doing", " todo")
     } else {
@@ -868,11 +1258,17 @@ fn tally_lines(t: &Tally, w: usize) -> Vec<Line<'static>> {
             Span::styled("(~)", BOLD),
             Span::raw(format!(" {}{doing}  ( ) {}{todo}", t.doing, t.todo)),
         ]),
-        Line::from([vec![Span::raw("   ")], percent(t)].concat()),
+        Line::from(
+            [
+                vec![Span::raw("   ")],
+                progress(t, shown, w.saturating_sub(18).min(16)),
+            ]
+            .concat(),
+        ),
     ]
 }
 
-fn item_details(p: &Project, item: &Item, w: usize) -> Vec<Line<'static>> {
+fn item_details(app: &App, p: &Project, item: &Item, w: usize) -> Vec<Line<'static>> {
     let mut lines = Vec::new();
     for (i, part) in wrap(&item.title, w.saturating_sub(8))
         .into_iter()
@@ -886,7 +1282,7 @@ fn item_details(p: &Project, item: &Item, w: usize) -> Vec<Line<'static>> {
         lines.push(Line::from([lead, vec![Span::styled(part, BOLD)]].concat()));
     }
     lines.push(Line::styled(
-        format!(" {}", "-".repeat(w.saturating_sub(1))),
+        format!(" {}", rule(w.saturating_sub(1))),
         MUTED,
     ));
     let bracket = item.status.icon().replace('(', "[").replace(')', "]");
@@ -897,22 +1293,56 @@ fn item_details(p: &Project, item: &Item, w: usize) -> Vec<Line<'static>> {
             Span::raw(item.status.word()),
         ],
     ));
-    let parent = match item.parent.and_then(|id| p.get(id)) {
-        Some(par) => vec![
-            tag(par.kind),
-            Span::raw(format!(" {}", fit(&par.title, w.saturating_sub(18)))),
+    lines.push(field(
+        "id",
+        vec![
+            Span::styled(format!("#{}", item.id), BOLD),
+            Span::styled(
+                if item.pinned { "  pinned" } else { "" },
+                Style::new().fg(Color::Yellow),
+            ),
         ],
-        None => vec![Span::raw("none (top level)")],
+    ));
+    // The way down from the top level, one ancestor per line.
+    let ancestors = p.ancestors(item.id);
+    if ancestors.is_empty() {
+        lines.push(field("under", vec![Span::styled("top level", MUTED)]));
+    }
+    for (k, a) in ancestors.iter().enumerate() {
+        let indent = " ".repeat(k * 2);
+        let lead = if k == 0 { "under" } else { "" };
+        lines.push(field(
+            lead,
+            vec![
+                Span::styled(format!("{indent}#{} ", a.id), MUTED),
+                tag(a.kind),
+                Span::raw(format!(
+                    " {}",
+                    fit(&a.title, w.saturating_sub(20 + indent.len()))
+                )),
+            ],
+        ));
+    }
+    // The date, and how long ago when there is room.
+    let when = |t: chrono::DateTime<chrono::Local>| {
+        let mut v = vec![Span::raw(t.format("%Y-%m-%d").to_string())];
+        let ago = ago(t);
+        if 11 + 10 + 2 + ago.len() <= w {
+            v.push(Span::styled(format!("  {ago}"), MUTED));
+        }
+        v
     };
-    lines.push(field("parent", parent));
-    lines.push(field(
-        "created",
-        vec![Span::raw(item.created.format("%Y-%m-%d").to_string())],
-    ));
-    lines.push(field(
-        "updated",
-        vec![Span::raw(item.updated.format("%Y-%m-%d %H:%M").to_string())],
-    ));
+    lines.push(field("created", when(item.created)));
+    lines.push(field("updated", when(item.updated)));
+    if p.ready_to_close(item.id) {
+        let green = Style::new().fg(Color::Green);
+        lines.push(Line::default());
+        lines.push(Line::styled("  Everything under it is done:", green));
+        lines.push(Line::from(vec![
+            Span::styled("  space", KEY),
+            Span::styled(" closes it too.", green),
+        ]));
+    }
     lines.push(Line::default());
     lines.push(Line::styled("  NOTES", MUTED));
     if item.notes.trim().is_empty() {
@@ -930,12 +1360,17 @@ fn item_details(p: &Project, item: &Item, w: usize) -> Vec<Line<'static>> {
     if kids.total() > 0 {
         lines.push(Line::default());
         lines.push(Line::styled("  TASKS", MUTED));
-        lines.extend(tally_lines(&kids, w));
+        let shown = app.anims.bar_value(&p.id, Some(item.id), frac(&kids));
+        lines.extend(tally_lines(&kids, w, shown));
     }
     if item.parent.is_some() {
         lines.push(Line::default());
         lines.push(Line::styled("  SIBLINGS", MUTED));
-        lines.extend(tally_lines(&p.tally_children(item.parent), w));
+        let sibs = p.tally_children(item.parent);
+        let shown = item.parent.map_or(frac(&sibs), |par| {
+            app.anims.bar_value(&p.id, Some(par), frac(&sibs))
+        });
+        lines.extend(tally_lines(&sibs, w, shown));
     }
     lines
 }
@@ -946,7 +1381,7 @@ fn project_details(p: &Project, w: usize) -> Vec<Line<'static>> {
             Span::raw(" "),
             Span::styled(fit(&p.name, w - 1), BOLD),
         ]),
-        Line::styled(format!(" {}", "-".repeat(w.saturating_sub(1))), MUTED),
+        Line::styled(format!(" {}", rule(w.saturating_sub(1))), MUTED),
         field(
             "folder",
             vec![Span::raw(fit(&display_path(&p.path), w.saturating_sub(12)))],
@@ -957,7 +1392,10 @@ fn project_details(p: &Project, w: usize) -> Vec<Line<'static>> {
         ),
         field(
             "updated",
-            vec![Span::raw(p.updated.format("%Y-%m-%d %H:%M").to_string())],
+            vec![
+                Span::raw(p.updated.format("%Y-%m-%d %H:%M").to_string()),
+                Span::styled(format!("  {}", ago(p.updated)), MUTED),
+            ],
         ),
     ]
 }
@@ -978,7 +1416,7 @@ fn centered(area: Rect, w: u16, h: u16) -> Rect {
 fn popup(f: &mut Frame, r: Rect, title: Vec<Span<'static>>) {
     f.render_widget(Clear, r);
     let buf = f.buffer_mut();
-    box_chars(buf, r, BOLD, '+', '-', '|');
+    box_chars(buf, r, BOLD, false);
     let mut t = vec![Span::raw(" ")];
     t.extend(title);
     t.push(Span::raw(" "));
@@ -988,12 +1426,14 @@ fn popup(f: &mut Frame, r: Rect, title: Vec<Span<'static>>) {
 fn draw_help(f: &mut Frame, screen: Screen) {
     let keys: &[(&str, &str)] = match screen {
         Screen::Overview => &[
-            ("enter", "open the selected project"),
-            ("tab / arrows", "select another project"),
+            ("enter", "open the project, or the item"),
+            ("tab / h l", "select another project"),
+            ("j k / arrows", "go through items in progress, bugs"),
             ("n", "new project (folder, then name)"),
             ("r", "rename the project"),
             ("p", "change the project's folder (browse)"),
             ("x", "delete the project"),
+            ("u", "undo the last change"),
             ("q / ctrl+c", "quit"),
         ],
         Screen::Project => &[
@@ -1005,21 +1445,53 @@ fn draw_help(f: &mut Frame, screen: Screen) {
             ("t", "change the type"),
             ("space", "mark done / not done"),
             ("w", "mark doing / not doing"),
+            ("p", "pin / unpin (kit next picks it first)"),
             ("d", "delete the item and its sub-items"),
+            ("u", "undo the last change"),
             ("J / K", "move down / up among siblings"),
+            ("> / shift+right", "indent: under the item above"),
+            ("< / shift+left", "outdent: next to its parent"),
+            ("/", "search titles and notes (#12 finds an id)"),
+            ("H", "hide / show done items"),
             ("tab / shift+tab", "next / previous project"),
-            ("esc", "back to all projects"),
+            ("esc", "clear the search, or back to all projects"),
             ("q / ctrl+c", "quit"),
         ],
     };
-    let r = centered(f.area(), 60, keys.len() as u16 + 4);
+    // Two columns when one would not fit the height and two fit the width.
+    let area = f.area();
+    let col_w: u16 = 62;
+    let fits = area.height.saturating_sub(6) as usize;
+    let cols = if keys.len() > fits && area.width >= col_w * 2 + 6 {
+        2
+    } else {
+        1
+    };
+    let per_col = keys.len().div_ceil(cols);
+    let r = centered(area, col_w * cols as u16 + 2, per_col as u16 + 4);
     popup(f, r, vec![Span::styled("help", BOLD)]);
     let buf = f.buffer_mut();
+    let rows = (r.height.saturating_sub(4)) as usize;
     for (i, (k, what)) in keys.iter().enumerate() {
+        let (col, row) = (i / per_col, i % per_col);
+        if row >= rows {
+            // No room even so: say how to see the rest.
+            put(
+                buf,
+                r.x + 2,
+                r.bottom() - 2,
+                &[Span::styled(
+                    "make the terminal taller to see every key",
+                    MUTED,
+                )],
+                r.right() - 1,
+            );
+            continue;
+        }
         put(
             buf,
-            r.x + 2,
-            r.y + 2 + i as u16,
+            r.x + 2 + col as u16 * col_w,
+            r.y + 2 + row as u16,
             &[Span::styled(format!("{k:<17}"), KEY), Span::raw(*what)],
             r.right() - 1,
         );
@@ -1181,7 +1653,7 @@ fn draw_picker(f: &mut Frame, app: &mut App) {
             r.y + 3,
         ));
     }
-    buf.set_string(x, r.y + 4, "-".repeat(w), MUTED);
+    buf.set_string(x, r.y + 4, rule(w), MUTED);
 
     // The rows, scrolled to keep the selection in view.
     let top = r.y + 5;
@@ -1407,163 +1879,5 @@ mod tests {
         assert_eq!(wrap("one two three", 7), vec!["one two", "three"]);
         assert_eq!(wrap("abcdefghij", 4), vec!["abcd", "efgh", "ij"]);
         assert_eq!(wrap("a\n\nb", 4), vec!["a", "", "b"]);
-    }
-}
-
-#[cfg(test)]
-mod snapshots {
-    //! `cargo test snapshot -- --ignored --nocapture` prints the screens drawn from sample data.
-
-    use std::path::PathBuf;
-
-    use ratatui::Terminal;
-    use ratatui::backend::TestBackend;
-    use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-
-    use crate::app::App;
-    use crate::model::{Kind, Project, Status};
-    use crate::store::Store;
-
-    fn sample(dir: &std::path::Path) -> Store {
-        let store = Store::at(dir.join("data")).unwrap();
-        let mut p = Project::new("My Project".into(), dir.join("my"));
-        let b = p.add_item(
-            Kind::Bug,
-            "Login crashes on empty password".into(),
-            None,
-            None,
-        );
-        for (t, s) in [
-            ("Reproduce on staging", Status::Done),
-            ("Add null check in auth handler", Status::Doing),
-            ("Write regression test", Status::Todo),
-        ] {
-            let id = p.add_item(Kind::Task, t.into(), Some(b), None);
-            p.edit_item(id, |i| i.status = s);
-        }
-        let f = p.add_item(Kind::Feature, "Dark mode".into(), None, None);
-        p.edit_item(f, |i| {
-            i.status = Status::Doing;
-            i.notes = "Follow the system theme by default.\nToggle lives in settings.".into()
-        });
-        for (t, s) in [
-            ("Define colour tokens", Status::Done),
-            ("Theme toggle in settings", Status::Doing),
-            ("Persist choice across sessions", Status::Todo),
-        ] {
-            let id = p.add_item(Kind::Task, t.into(), Some(f), None);
-            p.edit_item(id, |i| i.status = s);
-        }
-        let e = p.add_item(Kind::Feature, "Export to CSV".into(), None, None);
-        p.add_item(Kind::Task, "Pick columns".into(), Some(e), None);
-        p.add_item(Kind::Task, "Write file".into(), Some(e), None);
-        p.edit_item(e, |i| i.collapsed = true);
-        p.add_item(Kind::Task, "Update README screenshots".into(), None, None);
-        let c = p.add_item(Kind::Chore, "Bump dependencies".into(), None, None);
-        p.add_item(Kind::Task, "Run cargo update".into(), Some(c), None);
-        let ci = p.add_item(Kind::Task, "Set up CI".into(), None, None);
-        p.edit_item(ci, |i| i.status = Status::Done);
-        p.add_item(
-            Kind::Note,
-            "Ask Sam about the release date".into(),
-            None,
-            None,
-        );
-        std::fs::create_dir_all(&p.path).unwrap();
-        store.save(&p).unwrap();
-        let mut w = Project::new("Website".into(), dir.join("web"));
-        w.add_item(
-            Kind::Bug,
-            "Cart total rounds the wrong way".into(),
-            None,
-            None,
-        );
-        w.updated -= chrono::Duration::days(2);
-        store.save(&w).unwrap();
-        store
-    }
-
-    fn screen(app: &mut App, w: u16, h: u16) -> String {
-        let mut t = Terminal::new(TestBackend::new(w, h)).unwrap();
-        t.draw(|f| super::draw(f, app)).unwrap();
-        let buf = t.backend().buffer();
-        (0..h)
-            .map(|y| {
-                (0..w)
-                    .map(|x| buf[(x, y)].symbol().to_string())
-                    .collect::<String>()
-            })
-            .collect::<Vec<_>>()
-            .join("\n")
-    }
-
-    fn key(app: &mut App, c: KeyCode) {
-        app.on_key(KeyEvent::new(c, KeyModifiers::NONE));
-    }
-
-    #[test]
-    #[ignore]
-    fn snapshot() {
-        let dir = std::env::temp_dir().join(format!("kit-snap-{}", std::process::id()));
-        let store = sample(&dir);
-        // Started outside any project: the overview.
-        let mut app = App::new(store, PathBuf::from("/")).unwrap();
-        println!("{}\n", screen(&mut app, 100, 26));
-        key(&mut app, KeyCode::Char('n'));
-        println!("{}\n", screen(&mut app, 100, 26));
-        key(&mut app, KeyCode::Char('x'));
-        println!("{}\n", screen(&mut app, 100, 26));
-        key(&mut app, KeyCode::Backspace);
-        app.on_key(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL));
-        key(&mut app, KeyCode::Char('t'));
-        key(&mut app, KeyCode::Char('m'));
-        println!("{}\n", screen(&mut app, 100, 26));
-        key(&mut app, KeyCode::Esc);
-        key(&mut app, KeyCode::Esc);
-        key(&mut app, KeyCode::Esc);
-        // Started inside a project's folder: its view.
-        let store = Store::at(dir.join("data")).unwrap();
-        let mut app = App::new(store, dir.join("my")).unwrap();
-        println!("{}\n", screen(&mut app, 80, 24));
-        key(&mut app, KeyCode::Esc);
-        println!("{}\n", screen(&mut app, 80, 24));
-        key(&mut app, KeyCode::Enter);
-        for _ in 0..6 {
-            key(&mut app, KeyCode::Down);
-        }
-        println!("{}\n", screen(&mut app, 100, 26));
-        key(&mut app, KeyCode::Up);
-        key(&mut app, KeyCode::Up);
-        key(&mut app, KeyCode::Char('a'));
-        println!(
-            "{}\n",
-            screen(&mut app, 100, 26)
-                .lines()
-                .rev()
-                .take(3)
-                .collect::<Vec<_>>()
-                .join("\n")
-        );
-        key(&mut app, KeyCode::Esc);
-        key(&mut app, KeyCode::Char('s'));
-        for c in "Add keyboard shortcut".chars() {
-            key(&mut app, KeyCode::Char(c));
-        }
-        println!(
-            "{}\n",
-            screen(&mut app, 100, 26)
-                .lines()
-                .rev()
-                .take(3)
-                .collect::<Vec<_>>()
-                .join("\n")
-        );
-        key(&mut app, KeyCode::Enter);
-        key(&mut app, KeyCode::Char('e'));
-        println!("{}\n", screen(&mut app, 100, 26));
-        key(&mut app, KeyCode::Esc);
-        key(&mut app, KeyCode::Char('?'));
-        println!("{}\n", screen(&mut app, 100, 26));
-        std::fs::remove_dir_all(dir).unwrap();
     }
 }

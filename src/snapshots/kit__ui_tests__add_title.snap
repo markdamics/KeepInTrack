@@ -1,0 +1,5 @@
+---
+source: src/ui_tests.rs
+expression: footer(&mut f.app)
+---
+| New [TSK] under 'Checkout fails with an …': Write docs                                           |

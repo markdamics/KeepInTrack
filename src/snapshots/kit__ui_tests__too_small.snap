@@ -1,0 +1,6 @@
+---
+source: src/ui_tests.rs
+expression: "screen(&mut f.app, 30, 8)"
+---
+Make the terminal larger
+(40x12 at least).

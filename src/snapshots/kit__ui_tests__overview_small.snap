@@ -1,0 +1,24 @@
+---
+source: src/ui_tests.rs
+expression: "screen(&mut f.app, 72, 20)"
+---
++----------------------------------------------------------------------+
+| KEEPINTRACK   4 projects  44 items   36%  16/44 done                 |
++----------------------------------------------------------------------+
+| PROJECTS   1-2 of 4                                                  |
+| #=============================# +-----------------------------+      |
+| | > Acme Store                | |   Mobile App                |      |
+| | [BUG 2] [FTR 2] [TSK 13]    | | [BUG 2] [FTR 2] [TSK 7]     |      |
+| | [CHR 1] [NTE 1]             | | [CHR 1] [NTE 1]             |      |
+| |  ##........  21%  4/19      | |  #####.....  46%  6/13      |      |
+| |  edited just now            | |  edited 2 days ago          |      |
+| #=============================# +-----------------------------+      |
++----------------------------------------------------------------------+
+| IN PROGRESS (7)                                                      |
+| #1 [BUG] Checkout fails with an exp…  Acme Store           33%  1/3  |
+| OPEN BUGS (2)                                                        |
+| #12 [BUG] * Product images flicker …  Acme Store            0%  0/1  |
+| #1 [BUG] Sync stalls on a flaky net…  Mobile App            0%  0/2  |
++----------------------------------------------------------------------+
+| enter open  j/k items  n new project  r rename  ? help  q quit       |
++----------------------------------------------------------------------+

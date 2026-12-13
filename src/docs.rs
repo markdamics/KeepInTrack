@@ -1,7 +1,8 @@
 //! Screens for the documentation, drawn from made-up projects.
 //!
 //! `cargo test screenshots -- --ignored` writes one JSON dump per screen to `docs/screens/`;
-//! `python3 docs/render_screenshots.py` turns them into PNGs in `docs/screenshots/`.
+//! `python3 docs/render_screenshots.py` turns them into PNGs in `docs/screenshots/`
+//! (`make screenshots` does both).
 
 use std::path::PathBuf;
 
@@ -34,6 +35,7 @@ fn dump(t: &mut Terminal<TestBackend>, app: &mut App, cursor: bool) -> serde_jso
                         "b": c.modifier.contains(Modifier::BOLD),
                         "d": c.modifier.contains(Modifier::DIM),
                         "r": c.modifier.contains(Modifier::REVERSED),
+                        "u": c.modifier.contains(Modifier::UNDERLINED),
                     })
                 })
                 .collect()
@@ -59,7 +61,7 @@ fn screenshots() {
     let home = tmp.join("home");
     // Paths then read as ~/code/..., whoever runs this.
     unsafe { std::env::set_var("HOME", &home) };
-    let store = Store::at(tmp.join("data")).unwrap();
+    let mut store = Store::at(tmp.join("data")).unwrap();
     for p in sample(&home) {
         store.save(&p).unwrap();
     }
@@ -75,6 +77,11 @@ fn screenshots() {
     // Started outside any project: the start screen.
     let mut app = App::new(Store::at(tmp.join("data")).unwrap(), home.clone()).unwrap();
     save("overview", "kit  ~", dump(&mut t, &mut app, false));
+
+    // Tracking a new folder.
+    key(&mut app, KeyCode::Char('n'));
+    save("new-project", "kit  ~", dump(&mut t, &mut app, true));
+    key(&mut app, KeyCode::Esc);
 
     // Started in a project's folder: straight into it.
     let acme = home.join("code/acme-store");

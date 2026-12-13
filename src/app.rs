@@ -1,14 +1,19 @@
 //! App state and what each key does.
 
-use std::collections::HashMap;
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
+use crate::anim::{Anims, Effect};
 use crate::model::{Kind, Project, Status, project_for_dir};
 use crate::picker::{Outcome, Picker};
-use crate::store::Store;
+use crate::store::{Store, UiState, is_conflict};
 use crate::textarea::TextArea;
+use ratatui::style::Color;
+
+/// How many steps `u` can undo.
+const UNDO_DEPTH: usize = 50;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Screen {
@@ -20,6 +25,8 @@ pub enum Screen {
 #[derive(Debug, Clone)]
 pub enum Prompt {
     RenameProject,
+    /// Filters the tree as it is typed.
+    Search,
     NewItem {
         kind: Kind,
         parent: Option<u64>,
@@ -91,8 +98,23 @@ pub struct Row {
     /// For each ancestor below the top level: whether a guide line continues past it.
     pub guides: Vec<bool>,
     pub last: bool,
-    /// The 1-based position of a top-level item; `None` for sub-items.
-    pub number: Option<usize>,
+}
+
+/// Which part of the start screen has the selection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Focus {
+    Cards,
+    /// The list of items in progress and open bugs.
+    List,
+}
+
+/// An item on the start screen's list: (project index, item id).
+pub type Entry = (usize, u64);
+
+/// A project as it was before a change, to go back to with `u`.
+struct Undo {
+    project: Project,
+    what: String,
 }
 
 pub struct App {
@@ -109,12 +131,23 @@ pub struct App {
     pub message: Option<(String, bool)>,
     pub cwd: PathBuf,
     pub quit: bool,
-    remembered: HashMap<String, u64>,
+    /// Remembered between runs: selections and whether done items are hidden.
+    pub state: UiState,
+    /// The tree shows only items matching this (and their ancestors), when not empty.
+    pub filter: String,
+    pub focus: Focus,
+    /// The selected row of the start screen's list.
+    pub list_sel: usize,
+    undo: Vec<Undo>,
+    /// The project as it was before the change being made, for the animations.
+    before: Option<Project>,
+    pub anims: Anims,
 }
 
 impl App {
-    pub fn new(store: Store, cwd: PathBuf) -> anyhow::Result<App> {
+    pub fn new(mut store: Store, cwd: PathBuf) -> anyhow::Result<App> {
         let (projects, problems) = store.load()?;
+        let state = store.load_state();
         let mut app = App {
             store,
             projects,
@@ -127,10 +160,18 @@ impl App {
             message: problems.first().map(|p| (p.clone(), true)),
             cwd,
             quit: false,
-            remembered: HashMap::new(),
+            state,
+            filter: String::new(),
+            focus: Focus::Cards,
+            list_sel: 0,
+            undo: Vec::new(),
+            before: None,
+            anims: Anims::default(),
         };
         if let Some(i) = project_for_dir(&app.projects, &app.cwd) {
             app.open_project(i);
+        } else {
+            app.anims.push(Effect::Banner, 700);
         }
         Ok(app)
     }
@@ -143,35 +184,303 @@ impl App {
         self.projects.get_mut(self.current)
     }
 
+    /// The visible lines of the tree, after folding, the search and hiding done items.
     pub fn rows(&self) -> Vec<Row> {
         let mut out = Vec::new();
         if let Some(p) = self.project() {
-            walk(p, None, 0, &[], &mut out);
+            let keep = self.kept(p);
+            let searching = !self.filter.is_empty();
+            walk(p, None, 0, &[], &keep, searching, &mut out);
         }
         out
     }
 
+    /// The items the tree shows: those that pass the search and the done filter, and the
+    /// ancestors of those.
+    fn kept(&self, p: &Project) -> HashSet<u64> {
+        let needle = self.filter.to_lowercase();
+        let by_id = needle.strip_prefix('#').and_then(|n| n.parse::<u64>().ok());
+        let passes = |i: &crate::model::Item| {
+            (!self.state.hide_done || i.status != Status::Done)
+                && (needle.is_empty()
+                    || by_id.map_or_else(
+                        || {
+                            i.title.to_lowercase().contains(&needle)
+                                || i.notes.to_lowercase().contains(&needle)
+                        },
+                        |n| i.id == n,
+                    ))
+        };
+        let mut keep = HashSet::new();
+        for i in &p.items {
+            if passes(i) {
+                keep.insert(i.id);
+                keep.extend(p.ancestors(i.id).iter().map(|a| a.id));
+            }
+        }
+        keep
+    }
+
+    /// Writes the current project. A file changed by someone else is not overwritten:
+    /// the projects are reloaded instead, and the change is dropped with a message.
     fn save(&mut self) {
-        if let Some(p) = self.projects.get(self.current)
-            && let Err(e) = self.store.save(p)
+        let before = self.before.take();
+        let Some(p) = self.projects.get(self.current) else {
+            return;
+        };
+        let saved = self.store.save(p);
+        if saved.is_ok()
+            && let Some(b) = before
         {
-            self.message = Some((format!("{e:#}"), true));
+            self.animate_change(&b);
+        }
+        if let Err(e) = saved {
+            if is_conflict(&e) {
+                self.reload();
+                self.message = Some((
+                    "The project changed outside kit, so it was reloaded; do that again.".into(),
+                    true,
+                ));
+            } else {
+                self.message = Some((format!("{e:#}"), true));
+            }
+        }
+    }
+
+    /// Reloads the projects if their files changed outside the app (an agent, `kit add`,
+    /// another kit). Called before each key and now and then while idle.
+    pub fn sync(&mut self) {
+        if self.store.changed_on_disk() {
+            self.reload();
+            // Only in plain browsing: in a prompt or dialog the message would hide it.
+            if matches!(self.mode, Mode::Normal) {
+                self.message = Some(("Reloaded: changed outside kit.".into(), false));
+                self.anims.push(Effect::Typewriter, 220);
+            }
+        }
+    }
+
+    fn reload(&mut self) {
+        let current_id = self.project().map(|p| p.id.clone());
+        match self.store.load() {
+            Ok((projects, _)) => self.projects = projects,
+            Err(e) => {
+                self.message = Some((format!("{e:#}"), true));
+                return;
+            }
+        }
+        // Undoing to a state from before the outside change would throw that change away.
+        self.undo.clear();
+        match current_id.and_then(|id| self.projects.iter().position(|p| p.id == id)) {
+            Some(i) => self.current = i,
+            None => {
+                self.current = 0;
+                self.screen = Screen::Overview;
+            }
+        }
+        if self.screen == Screen::Project {
+            let ix = self.selected_index(&self.rows()).unwrap_or(0);
+            self.fix_selection(ix);
+        }
+    }
+
+    /// Starts the animations that show what changed since `before`: bars that move, a sweep
+    /// across rows that changed, sparkles on what got finished.
+    fn animate_change(&mut self, before: &Project) {
+        let Some(after) = self.projects.get(self.current) else {
+            return;
+        };
+        if after.id != before.id {
+            return;
+        }
+        let pid = after.id.clone();
+        let frac = |t: crate::model::Tally| {
+            if t.total() == 0 {
+                0.0
+            } else {
+                t.done as f64 / t.total() as f64
+            }
+        };
+        let mut effects = Vec::new();
+        let (b, a) = (before.tally(), after.tally());
+        let mut bars = vec![(None, frac(b.clone()), frac(a.clone()))];
+        if a.total() > 0 && a.done == a.total() && b.done != b.total() {
+            effects.push((
+                Effect::Sparkle {
+                    project: pid.clone(),
+                    item: None,
+                },
+                1100,
+            ));
+        }
+        for item in &after.items {
+            let id = item.id;
+            let kids_now = after.tally_children(Some(id));
+            let kids_then = before.tally_children(Some(id));
+            if kids_now.total() > 0 || kids_then.total() > 0 {
+                bars.push((Some(id), frac(kids_then), frac(kids_now)));
+            }
+            if after.ready_to_close(id) && !before.ready_to_close(id) {
+                effects.push((
+                    Effect::Sparkle {
+                        project: pid.clone(),
+                        item: Some(id),
+                    },
+                    1000,
+                ));
+            }
+            let color = match before.get(id) {
+                None => Some(Color::Cyan),
+                Some(old) if old.status != item.status => Some(match item.status {
+                    Status::Done => Color::Green,
+                    Status::Doing => Color::Yellow,
+                    Status::Todo => Color::Blue,
+                }),
+                Some(old)
+                    if self.selected == Some(id)
+                        && (old.title != item.title
+                            || old.notes != item.notes
+                            || old.kind != item.kind
+                            || old.pinned != item.pinned
+                            || old.parent != item.parent
+                            || before.children(old.parent).position(|i| i.id == id)
+                                != after.children(item.parent).position(|i| i.id == id)) =>
+                {
+                    Some(Color::Magenta)
+                }
+                _ => None,
+            };
+            if let Some(color) = color {
+                effects.push((
+                    Effect::Sweep {
+                        project: pid.clone(),
+                        item: id,
+                        color,
+                    },
+                    420,
+                ));
+            }
+        }
+        for (item, from, to) in bars {
+            self.anims.progress(&pid, item, from, to);
+        }
+        for (e, ms) in effects {
+            self.anims.push(e, ms);
+        }
+    }
+
+    /// Remembers the current project's state before a change, for `u`.
+    fn checkpoint(&mut self, what: impl Into<String>) {
+        if let Some(p) = self.project() {
+            let project = p.clone();
+            self.before = Some(project.clone());
+            self.undo.push(Undo {
+                project,
+                what: what.into(),
+            });
+            if self.undo.len() > UNDO_DEPTH {
+                self.undo.remove(0);
+            }
+        }
+    }
+
+    fn undo(&mut self) {
+        let Some(u) = self.undo.pop() else {
+            self.message = Some(("Nothing to undo.".into(), false));
+            return;
+        };
+        let i = match self.projects.iter().position(|p| p.id == u.project.id) {
+            Some(i) => {
+                self.before = Some(self.projects[i].clone());
+                self.projects[i] = u.project;
+                i
+            }
+            None => {
+                // A deleted project comes back.
+                self.projects.insert(0, u.project);
+                0
+            }
+        };
+        self.current = i;
+        self.save();
+        if self.screen == Screen::Project {
+            let ix = self.selected_index(&self.rows()).unwrap_or(0);
+            self.fix_selection(ix);
+        }
+        self.message = Some((format!("Undone: {}", u.what), false));
+    }
+
+    /// Saves what is remembered between runs. Called when the app quits.
+    pub fn save_state(&mut self) -> anyhow::Result<()> {
+        self.remember_selection();
+        self.state
+            .selected
+            .retain(|id, _| self.projects.iter().any(|p| &p.id == id));
+        self.store.save_state(&self.state)
+    }
+
+    fn remember_selection(&mut self) {
+        if self.screen == Screen::Project
+            && let (Some(p), Some(sel)) = (self.project(), self.selected)
+        {
+            self.state.selected.insert(p.id.clone(), sel);
         }
     }
 
     fn open_project(&mut self, i: usize) {
-        if let Some(p) = self.project()
-            && let Some(sel) = self.selected
-        {
-            self.remembered.insert(p.id.clone(), sel);
-        }
+        self.remember_selection();
         self.current = i;
         self.screen = Screen::Project;
         self.tree_scroll = 0;
+        self.filter.clear();
         self.selected = self
             .project()
-            .and_then(|p| self.remembered.get(&p.id).copied());
+            .and_then(|p| self.state.selected.get(&p.id).copied());
         self.fix_selection(0);
+        if let Some(p) = self.project() {
+            let project = p.id.clone();
+            self.anims.push(Effect::Cascade { project }, 260);
+        }
+    }
+
+    /// Opens a project on one item, unfolding what hides it.
+    fn open_item(&mut self, project: usize, id: u64) {
+        self.open_project(project);
+        let ancestors: Vec<u64> = self
+            .project()
+            .map(|p| p.ancestors(id).iter().map(|a| a.id).collect())
+            .unwrap_or_default();
+        let mut unfolded = false;
+        for a in ancestors {
+            if let Some(i) = self.project_mut().and_then(|p| p.get_mut(a))
+                && i.collapsed
+            {
+                i.collapsed = false;
+                unfolded = true;
+            }
+        }
+        if unfolded {
+            self.save();
+        }
+        self.selected = Some(id);
+        self.fix_selection(0);
+    }
+
+    /// The start screen's list: items in progress, then open bugs, as (project, item).
+    pub fn overview_list(&self) -> (Vec<Entry>, Vec<Entry>) {
+        let mut doing = Vec::new();
+        let mut bugs = Vec::new();
+        for (pi, p) in self.projects.iter().enumerate() {
+            for (id, _) in p.tree_order() {
+                let Some(i) = p.get(id) else { continue };
+                if i.status == Status::Doing {
+                    doing.push((pi, id));
+                } else if i.kind == Kind::Bug && i.status == Status::Todo {
+                    bugs.push((pi, id));
+                }
+            }
+        }
+        (doing, bugs)
     }
 
     /// Keeps the selection on a visible row: a hidden item gives way to its visible ancestor,
@@ -207,6 +516,17 @@ impl App {
             self.quit = true;
             return;
         }
+        self.sync();
+        self.handle(key);
+        // Each key clears the message, so one here is new: type it out.
+        if self.message.is_some() {
+            self.anims.push(Effect::Typewriter, 220);
+        }
+        // A change that did not get saved leaves nothing to animate later.
+        self.before = None;
+    }
+
+    fn handle(&mut self, key: KeyEvent) {
         match std::mem::replace(&mut self.mode, Mode::Normal) {
             Mode::Normal => match self.screen {
                 Screen::Overview => self.overview_key(key),
@@ -224,9 +544,16 @@ impl App {
 
     fn overview_key(&mut self, key: KeyEvent) {
         let n = self.projects.len();
+        let (doing, bugs) = self.overview_list();
+        let list: Vec<(usize, u64)> = doing.into_iter().chain(bugs).collect();
+        if self.focus == Focus::List && list.is_empty() {
+            self.focus = Focus::Cards;
+        }
+        self.list_sel = self.list_sel.min(list.len().saturating_sub(1));
         match key.code {
             KeyCode::Char('q') => self.quit = true,
             KeyCode::Char('?') => self.mode = Mode::Help,
+            KeyCode::Char('u') => self.undo(),
             KeyCode::Char('n') => {
                 let folder = display_path(&self.cwd);
                 self.mode = Mode::NewProject(NewProject {
@@ -237,20 +564,35 @@ impl App {
                 });
             }
             _ if n == 0 => {}
-            KeyCode::Enter => self.open_project(self.current),
-            KeyCode::Tab
-            | KeyCode::Right
-            | KeyCode::Char('l')
-            | KeyCode::Down
-            | KeyCode::Char('j') => {
+            KeyCode::Enter => match self.focus {
+                Focus::Cards => self.open_project(self.current),
+                Focus::List => {
+                    if let Some(&(pi, id)) = list.get(self.list_sel) {
+                        self.open_item(pi, id);
+                    }
+                }
+            },
+            KeyCode::Tab | KeyCode::Right | KeyCode::Char('l') => {
+                self.focus = Focus::Cards;
                 self.current = (self.current + 1) % n;
             }
-            KeyCode::BackTab
-            | KeyCode::Left
-            | KeyCode::Char('h')
-            | KeyCode::Up
-            | KeyCode::Char('k') => {
+            KeyCode::BackTab | KeyCode::Left | KeyCode::Char('h') => {
+                self.focus = Focus::Cards;
                 self.current = (self.current + n - 1) % n;
+            }
+            KeyCode::Down | KeyCode::Char('j') if !list.is_empty() => match self.focus {
+                Focus::Cards => {
+                    self.focus = Focus::List;
+                    self.list_sel = 0;
+                }
+                Focus::List => self.list_sel = (self.list_sel + 1).min(list.len() - 1),
+            },
+            KeyCode::Up | KeyCode::Char('k') if self.focus == Focus::List => {
+                if self.list_sel == 0 {
+                    self.focus = Focus::Cards;
+                } else {
+                    self.list_sel -= 1;
+                }
             }
             KeyCode::Char('r') => {
                 let name = self.projects[self.current].name.clone();
@@ -271,7 +613,7 @@ impl App {
             KeyCode::Char('x') | KeyCode::Delete => {
                 let p = &self.projects[self.current];
                 let msg = format!(
-                    "Delete project '{}' and its {} items? y/n",
+                    "Delete project '{}' and its {} items? y/n (u undoes)",
                     p.name,
                     p.items.len()
                 );
@@ -288,13 +630,31 @@ impl App {
         let n = self.projects.len();
         match key.code {
             KeyCode::Char('q') => self.quit = true,
+            KeyCode::Esc if !self.filter.is_empty() => {
+                self.filter.clear();
+                self.fix_selection(0);
+            }
             KeyCode::Esc => {
+                self.remember_selection();
                 self.screen = Screen::Overview;
-                if let (Some(s), Some(p)) = (sel, self.project()) {
-                    self.remembered.insert(p.id.clone(), s);
-                }
+                self.focus = Focus::Cards;
             }
             KeyCode::Char('?') => self.mode = Mode::Help,
+            KeyCode::Char('u') => self.undo(),
+            KeyCode::Char('/') => {
+                self.mode = Mode::Input {
+                    prompt: Prompt::Search,
+                    field: TextArea::new(&self.filter, false),
+                };
+            }
+            KeyCode::Char('H') => {
+                self.state.hide_done = !self.state.hide_done;
+                let ix = ix.unwrap_or(0);
+                self.fix_selection(ix);
+                if self.state.hide_done {
+                    self.message = Some(("Done items hidden; H shows them.".into(), false));
+                }
+            }
             KeyCode::Tab if n > 1 => self.open_project((self.current + 1) % n),
             KeyCode::BackTab if n > 1 => self.open_project((self.current + n - 1) % n),
             KeyCode::Down | KeyCode::Char('j') => self.select_row(&rows, ix.map_or(0, |i| i + 1)),
@@ -322,7 +682,33 @@ impl App {
             return;
         };
         let has_children = self.project().is_some_and(|p| p.has_children(id));
+        let shift = key.modifiers.contains(KeyModifiers::SHIFT);
         match key.code {
+            KeyCode::Char('>') | KeyCode::Right if key.code != KeyCode::Right || shift => {
+                self.checkpoint(format!("indent '{}'", item.title));
+                if self.project_mut().is_some_and(|p| p.indent(id)) {
+                    self.save();
+                } else {
+                    self.undo.pop();
+                    self.message = Some(("No item above it to go under.".into(), true));
+                }
+            }
+            KeyCode::Char('<') | KeyCode::Left if key.code != KeyCode::Left || shift => {
+                self.checkpoint(format!("outdent '{}'", item.title));
+                if self.project_mut().is_some_and(|p| p.outdent(id)) {
+                    self.save();
+                } else {
+                    self.undo.pop();
+                    self.message = Some(("It is already at the top level.".into(), true));
+                }
+            }
+            KeyCode::Char('p') => {
+                self.checkpoint(format!("pin '{}'", item.title));
+                if let Some(p) = self.project_mut() {
+                    p.edit_item(id, |i| i.pinned = !i.pinned);
+                    self.save();
+                }
+            }
             KeyCode::Enter if has_children => self.set_collapsed(id, !item.collapsed),
             KeyCode::Right | KeyCode::Char('l') if has_children => self.set_collapsed(id, false),
             KeyCode::Left | KeyCode::Char('h') => {
@@ -375,13 +761,20 @@ impl App {
                     1 => " and its sub-item".into(),
                     n => format!(" and its {n} sub-items"),
                 };
-                let msg = format!("Delete [{}] '{}'{extra}? y/n", item.kind.tag(), item.title);
+                let msg = format!(
+                    "Delete [{}] '{}'{extra}? y/n (u undoes)",
+                    item.kind.tag(),
+                    item.title
+                );
                 self.mode = Mode::Confirm(Confirm::DeleteItem(id), msg);
             }
             KeyCode::Char('J') | KeyCode::Char('K') => {
                 let up = key.code == KeyCode::Char('K');
+                self.checkpoint(format!("move '{}'", item.title));
                 if self.project_mut().is_some_and(|p| p.move_item(id, up)) {
                     self.save();
+                } else {
+                    self.undo.pop();
                 }
             }
             _ => {}
@@ -404,13 +797,45 @@ impl App {
     }
 
     fn set_status(&mut self, id: u64, status: Status) {
-        if let Some(p) = self.project_mut() {
-            p.edit_item(id, |i| i.status = status);
-            self.save();
+        let Some(title) = self
+            .project()
+            .and_then(|p| p.get(id))
+            .map(|i| i.title.clone())
+        else {
+            return;
+        };
+        self.checkpoint(format!("mark '{title}' {}", status.word()));
+        let Some(p) = self.project_mut() else { return };
+        p.edit_item(id, |i| i.status = status);
+        let parent = p.get(id).and_then(|i| i.parent);
+        let ready = parent
+            .filter(|&par| status == Status::Done && p.ready_to_close(par))
+            .and_then(|par| p.get(par))
+            .map(|par| par.title.clone());
+        self.save();
+        if let Some(t) = ready {
+            self.message = Some((
+                format!("Everything under '{t}' is done: close it too?"),
+                false,
+            ));
         }
     }
 
     fn input_key(&mut self, key: KeyEvent, mut prompt: Prompt, mut field: TextArea) {
+        if matches!(prompt, Prompt::Search) {
+            match key.code {
+                KeyCode::Esc => self.filter.clear(),
+                KeyCode::Enter => {}
+                _ => {
+                    field.input(key);
+                    self.filter = field.text().trim().to_string();
+                    self.mode = Mode::Input { prompt, field };
+                }
+            }
+            let ix = self.selected_index(&self.rows()).unwrap_or(0);
+            self.fix_selection(ix);
+            return;
+        }
         match key.code {
             KeyCode::Esc => {}
             KeyCode::Enter => self.submit(prompt, field),
@@ -438,7 +863,9 @@ impl App {
             Prompt::RenameProject | Prompt::NewItem { .. } if text.is_empty() => {
                 retry(self, "It needs a name.".into(), prompt, field);
             }
+            Prompt::Search => {}
             Prompt::RenameProject => {
+                self.checkpoint("rename the project");
                 if let Some(p) = self.project_mut() {
                     p.name = text;
                     p.touch();
@@ -450,6 +877,7 @@ impl App {
                 parent,
                 after,
             } => {
+                self.checkpoint(format!("add '{text}'"));
                 if let Some(p) = self.project_mut() {
                     let id = p.add_item(kind, text, parent, after);
                     self.selected = Some(id);
@@ -531,6 +959,7 @@ impl App {
             PickFor::ProjectPath => {
                 match self.check_path(&path.to_string_lossy(), Some(self.current)) {
                     Ok(path) => {
+                        self.checkpoint("change the project's folder");
                         if let Some(p) = self.project_mut() {
                             p.path = path;
                             p.touch();
@@ -552,7 +981,7 @@ impl App {
             return Err("It needs a folder.".into());
         }
         let expanded = match text.strip_prefix('~') {
-            Some(rest) => match dirs::home_dir() {
+            Some(rest) => match home_dir() {
                 Some(h) => h.join(rest.trim_start_matches('/')),
                 None => PathBuf::from(text),
             },
@@ -599,6 +1028,7 @@ impl App {
                 };
             }
             TypeChoice::Change(id) => {
+                self.checkpoint("change the type");
                 if let Some(p) = self.project_mut() {
                     p.edit_item(id, |i| i.kind = kind);
                     self.save();
@@ -613,6 +1043,10 @@ impl App {
         }
         match what {
             Confirm::DeleteProject => {
+                self.checkpoint(format!(
+                    "delete project '{}'",
+                    self.projects[self.current].name
+                ));
                 let p = self.projects.remove(self.current);
                 if let Err(e) = self.store.delete(&p) {
                     self.message = Some((format!("{e:#}"), true));
@@ -622,6 +1056,11 @@ impl App {
                 self.current = self.current.min(self.projects.len().saturating_sub(1));
             }
             Confirm::DeleteItem(id) => {
+                let title = self
+                    .project()
+                    .and_then(|p| p.get(id))
+                    .map(|i| i.title.clone());
+                self.checkpoint(format!("delete '{}'", title.unwrap_or_default()));
                 let rows = self.rows();
                 let ix = rows.iter().position(|r| r.id == id).unwrap_or(0);
                 if let Some(p) = self.project_mut() {
@@ -644,6 +1083,7 @@ impl App {
                     self.message = Some(("It needs a title.".into(), true));
                 } else {
                     let notes = edit.notes.text().trim_end().to_string();
+                    self.checkpoint(format!("edit '{title}'"));
                     if let Some(p) = self.project_mut() {
                         p.edit_item(edit.id, |i| {
                             i.title = title;
@@ -668,8 +1108,21 @@ impl App {
     }
 }
 
-fn walk(p: &Project, parent: Option<u64>, depth: usize, guides: &[bool], out: &mut Vec<Row>) {
-    let kids: Vec<_> = p.children(parent).collect();
+/// Adds the kept children of `parent` to the rows. A search shows matches inside folded
+/// items too.
+fn walk(
+    p: &Project,
+    parent: Option<u64>,
+    depth: usize,
+    guides: &[bool],
+    keep: &HashSet<u64>,
+    searching: bool,
+    out: &mut Vec<Row>,
+) {
+    let kids: Vec<_> = p
+        .children(parent)
+        .filter(|k| keep.contains(&k.id))
+        .collect();
     for (i, k) in kids.iter().enumerate() {
         let last = i + 1 == kids.len();
         out.push(Row {
@@ -677,14 +1130,13 @@ fn walk(p: &Project, parent: Option<u64>, depth: usize, guides: &[bool], out: &m
             depth,
             guides: guides.to_vec(),
             last,
-            number: (depth == 0).then_some(i + 1),
         });
-        if !k.collapsed {
+        if !k.collapsed || searching {
             let mut g = guides.to_vec();
             if depth > 0 {
                 g.push(!last);
             }
-            walk(p, Some(k.id), depth + 1, &g, out);
+            walk(p, Some(k.id), depth + 1, &g, keep, searching, out);
         }
     }
 }
@@ -700,9 +1152,23 @@ fn folder_name(text: &str) -> String {
         .to_string()
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The home folder for `display_path` in tests, so screens read `~/code/...` anywhere.
+    pub static TEST_HOME: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
+fn home_dir() -> Option<PathBuf> {
+    #[cfg(test)]
+    if let Some(h) = TEST_HOME.with(|h| h.borrow().clone()) {
+        return Some(h);
+    }
+    dirs::home_dir()
+}
+
 /// A path with the home folder shown as `~`.
 pub fn display_path(path: &Path) -> String {
-    if let Some(home) = dirs::home_dir()
+    if let Some(home) = home_dir()
         && let Ok(rest) = path.strip_prefix(&home)
     {
         return if rest.as_os_str().is_empty() {

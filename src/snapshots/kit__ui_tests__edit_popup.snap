@@ -1,0 +1,30 @@
+---
+source: src/ui_tests.rs
+expression: "screen(&mut f.app, 100, 26)"
+---
++-- ~/code/acme-store -----------------------------------------------------------------------------+
+| [Acme Store]  Mobile App  Website  Home Server                           ###.........  21%  4/19 |
++----------------------------------------------------------+---------------------------------------+
+| TREE                                                     | DETAILS                               |
+|  #1 (~) [BUG+-- edit [BUG] --------------------------------------------------------+h an         |
+|  #2 |- (x) [|                                                                      |             |
+|  #3 |- (~) [| Title                                                                |-----------  |
+|  #4 `- ( ) [| Checkout fails with an expired coupon                                |             |
+|  #5 (~) [FTR|                                                                      |             |
+|  #6 |- (x) [| Notes                                                                |             |
+|  #7 |- (~) [| Only with coupons that expire today: the check compares dates in UTC |days ago     |
+|  #8 `- ( ) [| .                                                                    |inutes ago   |
+|  #9 ( ) [FTR|                                                                      |             |
+| #12 ( ) [BUG|                                                                      |             |
+| #13 `- ( ) [|                                                                      |expire       |
+| #14 ( ) [CHR|                                                                      |es dates     |
+| #15 |- (x) [|                                                                      |             |
+| #16 `- ( ) [|                                                                      |             |
+| #17 ( ) [TSK|                                                                      |             |
+| #18 (x) [TSK|                                                                      |  ( ) 1 todo |
+| #19 ( ) [NTE| tab switch field  ctrl+s save  esc cancel                            |1/3          |
+|             +----------------------------------------------------------------------+             |
+|                                                          |                                       |
++----------------------------------------------------------+---------------------------------------+
+| a add  s sub-item  e edit  space done  w doing  / search  H hide done  u undo  ? help  q quit    |
++--------------------------------------------------------------------------------------------------+

@@ -1,9 +1,26 @@
 //! Projects, items and the tree operations on them.
 
+use std::cell::Cell;
 use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Local};
 use serde::{Deserialize, Serialize};
+
+thread_local! {
+    /// A fixed "now" for tests, so dates and "edited 2 days ago" never change.
+    static FIXED_NOW: Cell<Option<DateTime<Local>>> = const { Cell::new(None) };
+}
+
+/// The current time, or the time fixed by [`fix_now`] on this thread.
+pub fn now() -> DateTime<Local> {
+    FIXED_NOW.with(|f| f.get()).unwrap_or_else(Local::now)
+}
+
+/// Fixes [`now`] on this thread (for tests and screenshots).
+#[cfg(test)]
+pub fn fix_now(t: DateTime<Local>) {
+    FIXED_NOW.with(|f| f.set(Some(t)));
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -49,6 +66,25 @@ impl Kind {
         Kind::ALL.into_iter().find(|k| k.key().0 == c)
     }
 
+    /// The lowercase word: `bug`, `feature`, ...
+    pub fn word(self) -> &'static str {
+        match self {
+            Kind::Bug => "bug",
+            Kind::Feature => "feature",
+            Kind::Task => "task",
+            Kind::Chore => "chore",
+            Kind::Note => "note",
+        }
+    }
+
+    /// Parses `bug`, `feature`, `ftr`, `f`, ... in any case.
+    pub fn parse(s: &str) -> Option<Kind> {
+        let s = s.to_ascii_lowercase();
+        Kind::ALL.into_iter().find(|k| {
+            s == k.word() || s == k.tag().to_ascii_lowercase() || s == k.key().0.to_string()
+        })
+    }
+
     pub fn next(self) -> Kind {
         let i = Kind::ALL.iter().position(|k| *k == self).unwrap_or(0);
         Kind::ALL[(i + 1) % Kind::ALL.len()]
@@ -79,6 +115,15 @@ impl Status {
             Status::Done => "done",
         }
     }
+
+    pub fn parse(s: &str) -> Option<Status> {
+        match s.to_ascii_lowercase().as_str() {
+            "todo" => Some(Status::Todo),
+            "doing" => Some(Status::Doing),
+            "done" => Some(Status::Done),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -96,6 +141,9 @@ pub struct Item {
     /// Whether its sub-items are hidden in the tree.
     #[serde(default)]
     pub collapsed: bool,
+    /// Marked as important: shown with a `*`, and picked first by `kit next`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pinned: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -149,7 +197,7 @@ fn first_id() -> u64 {
 
 impl Project {
     pub fn new(name: String, path: PathBuf) -> Project {
-        let now = Local::now();
+        let now = now();
         Project {
             id: format!("{}-{}", slug(&name), now.format("%Y%m%d%H%M%S%3f")),
             name,
@@ -216,7 +264,154 @@ impl Project {
     }
 
     pub fn touch(&mut self) {
-        self.updated = Local::now();
+        self.updated = now();
+    }
+
+    /// Every item, depth-first in tree order (folding ignored), with its depth.
+    pub fn tree_order(&self) -> Vec<(u64, usize)> {
+        fn go(p: &Project, parent: Option<u64>, depth: usize, out: &mut Vec<(u64, usize)>) {
+            for c in p.children(parent) {
+                out.push((c.id, depth));
+                go(p, Some(c.id), depth + 1, out);
+            }
+        }
+        let mut out = Vec::new();
+        go(self, None, 0, &mut out);
+        out
+    }
+
+    /// The item's ancestors, top level first.
+    pub fn ancestors(&self, id: u64) -> Vec<&Item> {
+        let mut out = Vec::new();
+        let mut cur = self.get(id).and_then(|i| i.parent);
+        while let Some(p) = cur.and_then(|c| self.get(c)) {
+            out.push(p);
+            cur = p.parent;
+        }
+        out.reverse();
+        out
+    }
+
+    /// An open item whose sub-items are all done: it can probably be closed too.
+    pub fn ready_to_close(&self, id: u64) -> bool {
+        let t = self.tally_children(Some(id));
+        t.total() > 0
+            && t.done == t.total()
+            && self.get(id).is_some_and(|i| i.status != Status::Done)
+    }
+
+    /// What to work on next: an item in progress, else a pinned open one, else the first
+    /// open one. Leaves (items with nothing open under them) win, and notes are skipped.
+    pub fn next_item(&self) -> Option<&Item> {
+        let order: Vec<&Item> = self
+            .tree_order()
+            .into_iter()
+            .filter_map(|(id, _)| self.get(id))
+            .filter(|i| i.kind != Kind::Note && i.status != Status::Done)
+            .collect();
+        let leaf = |i: &&Item| !self.children(Some(i.id)).any(|c| c.status != Status::Done);
+        let doing = |i: &&Item| i.status == Status::Doing;
+        let pinned = |i: &&Item| i.pinned || self.ancestors(i.id).iter().any(|a| a.pinned);
+        order
+            .iter()
+            .find(|i| doing(i) && leaf(i))
+            .or_else(|| order.iter().find(|i| doing(i)))
+            .or_else(|| order.iter().find(|i| pinned(i) && leaf(i)))
+            .or_else(|| order.iter().find(|i| leaf(i)))
+            .copied()
+    }
+
+    /// Moves an item (and everything under it) under `parent`, right after the sibling
+    /// `after`, or last. Refuses to move an item into its own subtree.
+    pub fn reparent(
+        &mut self,
+        id: u64,
+        parent: Option<u64>,
+        after: Option<u64>,
+    ) -> Result<(), String> {
+        if let Some(p) = parent {
+            if self.get(p).is_none() {
+                return Err(format!("no item #{p}"));
+            }
+            if self.subtree(id).contains(&p) {
+                return Err("an item cannot go under itself".into());
+            }
+        }
+        let Some(ix) = self.index_of(id) else {
+            return Err(format!("no item #{id}"));
+        };
+        let mut item = self.items.remove(ix);
+        item.parent = parent;
+        item.updated = now();
+        match after.filter(|a| *a != id).and_then(|a| self.index_of(a)) {
+            Some(ax) => self.items.insert(ax + 1, item),
+            None => self.items.push(item),
+        }
+        if let Some(p) = parent.and_then(|p| self.get_mut(p)) {
+            p.collapsed = false;
+        }
+        self.touch();
+        Ok(())
+    }
+
+    /// Makes the item the last sub-item of its previous sibling. False when there is none.
+    pub fn indent(&mut self, id: u64) -> bool {
+        let Some(item) = self.get(id) else {
+            return false;
+        };
+        let parent = item.parent;
+        let prev = self
+            .children(parent)
+            .take_while(|i| i.id != id)
+            .last()
+            .map(|i| i.id);
+        prev.is_some_and(|p| self.reparent(id, Some(p), None).is_ok())
+    }
+
+    /// Makes the item the next sibling of its parent. False at the top level.
+    pub fn outdent(&mut self, id: u64) -> bool {
+        let Some(parent) = self.get(id).and_then(|i| i.parent) else {
+            return false;
+        };
+        let grand = self.get(parent).and_then(|p| p.parent);
+        self.reparent(id, grand, Some(parent)).is_ok()
+    }
+
+    /// The project as GitHub-flavoured Markdown: a checklist tree with notes.
+    pub fn to_markdown(&self) -> String {
+        let t = self.tally();
+        let mut out = format!(
+            "# {}
+
+{}/{} done ({}%)
+
+",
+            self.name,
+            t.done,
+            t.total(),
+            t.percent()
+        );
+        for (id, depth) in self.tree_order() {
+            let Some(i) = self.get(id) else { continue };
+            let pad = "  ".repeat(depth);
+            let check = if i.status == Status::Done { "x" } else { " " };
+            let doing = if i.status == Status::Doing {
+                " _(doing)_"
+            } else {
+                ""
+            };
+            let pin = if i.pinned { " \u{2605}" } else { "" };
+            out.push_str(&format!(
+                "{pad}- [{check}] **{}** {} (#{}){doing}{pin}\n",
+                i.kind.tag(),
+                i.title,
+                i.id
+            ));
+            for line in i.notes.lines() {
+                out.push_str(&format!("{pad}  > {line}\n"));
+            }
+        }
+        out
     }
 
     /// Adds an item under `parent`, right after the sibling `after`, or last.
@@ -227,7 +422,7 @@ impl Project {
         parent: Option<u64>,
         after: Option<u64>,
     ) -> u64 {
-        let now = Local::now();
+        let now = now();
         let id = self.next_id;
         self.next_id += 1;
         let item = Item {
@@ -240,6 +435,7 @@ impl Project {
             created: now,
             updated: now,
             collapsed: false,
+            pinned: false,
         };
         match after.and_then(|a| self.index_of(a)) {
             Some(ix) => self.items.insert(ix + 1, item),
@@ -288,7 +484,7 @@ impl Project {
     pub fn edit_item(&mut self, id: u64, f: impl FnOnce(&mut Item)) {
         if let Some(item) = self.get_mut(id) {
             f(item);
-            item.updated = Local::now();
+            item.updated = now();
             self.touch();
         }
     }
@@ -330,7 +526,7 @@ pub fn project_for_dir(projects: &[Project], dir: &Path) -> Option<usize> {
 
 /// "just now", "5 minutes ago", "2 days ago", ...
 pub fn ago(t: DateTime<Local>) -> String {
-    let secs = (Local::now() - t).num_seconds().max(0);
+    let secs = (now() - t).num_seconds().max(0);
     let (n, unit) = match secs {
         s if s < 60 => return "just now".into(),
         s if s < 3600 => (s / 60, "minute"),

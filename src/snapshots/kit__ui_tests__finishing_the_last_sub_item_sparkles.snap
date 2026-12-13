@@ -1,0 +1,16 @@
+---
+source: src/ui_tests.rs
+expression: "screen(&mut f.app, 100, 12)"
+---
++-- ~/code/acme-store -----------------------------------------------------------------------------+
+| [Acme Store]  Mobile App  Website  Home Server                           ####........  31%  6/19 |
++----------------------------------------------------------+---------------------------------------+
+| TREE   '    '+                   +    +     .  '        *| DETAILS                               |
+|  #1 (~) [BUG] Checkout fails with an expir… 3/3 all done | [TSK]  Add a regression test          |
+|  #2 |- (x) [TSK] Reproduce with a test coupon  +  *     *| ------------------------------------  |
+|  #3 |- (x) [TSK] Compare expiry in the shop's time zone  |  status   [x] done                    |
+|  #4 `- (x) [TSK] Add a regression test                   |  id       #4                          |
+|  #5 (~) [FTR] Dark mode                              1/3v|  under    #1 [BUG] Checkout fails w…  |
++----------------------------------------------------------+---------------------------------------+
+| Everything under 'Checkout fails with an expired coupon' is done: close it too?                  |
++--------------------------------------------------------------------------------------------------+

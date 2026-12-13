@@ -5,7 +5,7 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
-use chrono::{Duration, Local};
+use chrono::Duration;
 
 use crate::model::{Kind, Project, Status};
 use crate::store::Store;
@@ -20,7 +20,7 @@ impl Demo {
         let root = std::env::temp_dir().join(format!("kit-demo-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let demo = Demo { root };
-        let store = Store::at(demo.data())?;
+        let mut store = Store::at(demo.data())?;
         for p in sample(&demo.home()) {
             store
                 .save(&p)
@@ -64,7 +64,7 @@ fn project(home: &Path, name: &str, folder: &str, days_ago: i64, items: &[Spec])
         }
     }
     // Spread the dates out so they read like real use.
-    let now = Local::now();
+    let now = crate::model::now();
     p.created = now - Duration::days(days_ago + 40);
     for (n, i) in p.items.iter_mut().enumerate() {
         i.created = now - Duration::days(days_ago + 12 - (n as i64 % 9));
@@ -75,6 +75,13 @@ fn project(home: &Path, name: &str, folder: &str, days_ago: i64, items: &[Spec])
     }
     for i in p.items.iter_mut().filter(|i| i.title.starts_with("Export")) {
         i.collapsed = true; // shows the folded marker
+    }
+    for i in p
+        .items
+        .iter_mut()
+        .filter(|i| i.title.starts_with("Product images"))
+    {
+        i.pinned = true; // shows the pin
     }
     p.updated = now - Duration::days(days_ago) - Duration::seconds(20);
     p

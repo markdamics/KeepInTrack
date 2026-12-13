@@ -1,7 +1,10 @@
 //! KeepInTrack: a terminal to-do tree for your projects. Run it as `kit`.
 
+mod anim;
 mod app;
+mod cli;
 mod demo;
+mod mcp;
 mod model;
 mod picker;
 mod store;
@@ -10,6 +13,8 @@ mod ui;
 
 #[cfg(test)]
 mod docs;
+#[cfg(test)]
+mod ui_tests;
 
 use std::time::Duration;
 
@@ -23,38 +28,59 @@ use store::Store;
 const HELP: &str = "\
 kit - keep in track of your projects' bugs, features and tasks
 
-Usage: kit [-demo | --help | --version | --data-dir]
+Usage: kit [--demo] [--unicode]     open the app
+       kit COMMAND [ARGS]           see or change items without the app
+       kit --help | --version | --data-dir
 
 Run it from a project's folder to open that project, or from anywhere else
 to see all your projects.
 
-  -demo, --demo  try it out with made-up projects; nothing is saved, and
-                 your own projects are not touched
+  --demo      try it out with made-up projects; nothing is saved, and
+              your own projects are not touched
+  --unicode   draw lines with box characters (or set KIT_UNICODE=1)
+  --no-animations
+              no moving bars, sweeps or sparkles (or set KIT_ANIMATIONS=0)
 
 Data lives in one JSON file per project, in the KeepInTrack folder:
   $KIT_DATA_DIR if set, else ~/.local/share/KeepInTrack (on Linux).
 
-Press ? in the app for its keys.";
+Press ? in the app for its keys.
+";
 
 fn main() -> Result<()> {
-    let mut demo = None;
-    match std::env::args().nth(1).as_deref() {
-        None => {}
-        Some("-demo" | "--demo") => demo = Some(demo::Demo::create()?),
-        Some("-h" | "--help") => {
-            println!("{HELP}");
-            return Ok(());
-        }
-        Some("-V" | "--version") => {
-            println!("kit {}", env!("CARGO_PKG_VERSION"));
-            return Ok(());
-        }
-        Some("--data-dir") => {
-            println!("{}", Store::open()?.dir().display());
-            return Ok(());
-        }
-        Some(other) => bail!("unknown argument '{other}'; see kit --help"),
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(cmd) = args.first().filter(|a| cli::COMMANDS.contains(&a.as_str())) {
+        let cwd = std::env::current_dir()?;
+        let cwd = cwd.canonicalize().unwrap_or(cwd);
+        return cli::run(cmd, &args[1..], Store::open()?, cwd);
     }
+
+    let mut demo = None;
+    let mut unicode = std::env::var("KIT_UNICODE").is_ok_and(|v| !v.is_empty() && v != "0");
+    let mut animations = std::env::var("KIT_ANIMATIONS").map_or(true, |v| v != "0" && v != "off");
+    for a in &args {
+        match a.as_str() {
+            "-demo" | "--demo" => demo = Some(demo::Demo::create()?),
+            "--unicode" => unicode = true,
+            "--ascii" => unicode = false,
+            "--no-animations" => animations = false,
+            "-h" | "--help" | "help" => {
+                println!("{HELP}\n{}", cli::HELP);
+                return Ok(());
+            }
+            "-V" | "--version" => {
+                println!("kit {}", env!("CARGO_PKG_VERSION"));
+                return Ok(());
+            }
+            "--data-dir" => {
+                println!("{}", Store::open()?.dir().display());
+                return Ok(());
+            }
+            other => bail!("unknown argument '{other}'; see kit --help"),
+        }
+    }
+    ui::set_unicode(unicode);
+    anim::set_enabled(animations);
 
     let (store, cwd) = match &demo {
         Some(d) => {
@@ -73,21 +99,42 @@ fn main() -> Result<()> {
     let mut terminal = ratatui::init();
     let result = run(&mut terminal, &mut app);
     ratatui::restore();
+    let saved = if demo.is_some() {
+        Ok(())
+    } else {
+        app.save_state()
+    };
     if demo.is_some() {
         println!("That was the demo: nothing was saved. Run kit to track your own projects.");
     }
-    result
+    result.and(saved)
 }
 
+/// How often to look for changes from agents and `kit` commands (and keep "edited 2
+/// minutes ago" true).
+const SYNC_EVERY: Duration = Duration::from_secs(2);
+/// About 30 frames a second, only while an animation runs.
+const FRAME: Duration = Duration::from_millis(33);
+
 fn run(terminal: &mut DefaultTerminal, app: &mut App) -> Result<()> {
+    let mut last_sync = std::time::Instant::now();
     while !app.quit {
         terminal.draw(|f| ui::draw(f, app))?;
-        // Wake now and then so "edited 2 minutes ago" stays true.
-        if event::poll(Duration::from_secs(30))?
-            && let Event::Key(key) = event::read()?
-            && key.kind == KeyEventKind::Press
-        {
-            app.on_key(key);
+        let animating = app.anims.active();
+        if !animating {
+            app.anims.prune();
+        }
+        let wait = if animating { FRAME } else { SYNC_EVERY };
+        if event::poll(wait)? {
+            if let Event::Key(key) = event::read()?
+                && key.kind == KeyEventKind::Press
+            {
+                app.on_key(key);
+                last_sync = std::time::Instant::now();
+            }
+        } else if last_sync.elapsed() >= SYNC_EVERY {
+            app.sync();
+            last_sync = std::time::Instant::now();
         }
     }
     Ok(())

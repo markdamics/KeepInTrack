@@ -25,3 +25,5 @@ rustc-ice-*.txt
 
 # Screen dumps that docs/render_screenshots.py turns into PNGs
 docs/screens/
+
+__pycache__/

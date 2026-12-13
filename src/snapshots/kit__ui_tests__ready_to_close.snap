@@ -1,0 +1,26 @@
+---
+source: src/ui_tests.rs
+expression: "screen(&mut f.app, 100, 22)"
+---
++-- ~/code/website --------------------------------------------------------------------------------+
+| Acme Store  Mobile App  [Website]  Home Server                            ########....  62%  5/8 |
++----------------------------------------------------------+---------------------------------------+
+| TREE                                                     | DETAILS                               |
+| #1 (~) [BUG] Cart total rounds the wrong w… 2/2 all done | [BUG]  Cart total rounds the wrong    |
+| #2 |- (x) [TSK] Use integer cents                        |        way                            |
+| #3 `- (x) [TSK] Fix the tax display                      | ------------------------------------  |
+| #4 ( ) [FTR] Search the blog                         0/1 |  status   [~] doing                   |
+| #5 `- ( ) [TSK] Index posts at build time                |  id       #1                          |
+| #6 (x) [TSK] Write the pricing page                      |  under    top level                   |
+| #7 (x) [TSK] Compress hero images                        |  created  2026-11-10  3 weeks ago     |
+| #8 (x) [CHR] Renew the domain                            |  updated  2026-11-22  9 days ago      |
+|                                                          |                                       |
+|                                                          |  Everything under it is done:         |
+|                                                          |  space closes it too.                 |
+|                                                          |                                       |
+|                                                          |  NOTES                                |
+|                                                          |   none yet: press e to add            |
+|                                                          |                                       |
++----------------------------------------------------------+---------------------------------------+
+| a add  s sub-item  e edit  space done  w doing  / search  H hide done  u undo  ? help  q quit    |
++--------------------------------------------------------------------------------------------------+

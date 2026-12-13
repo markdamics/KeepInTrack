@@ -1,0 +1,5 @@
+---
+source: src/ui_tests.rs
+expression: footer(&mut f.app)
+---
+| New: [b]ug  [f]eature  [t]ask  [c]hore  [n]ote  esc=cancel                                       |
