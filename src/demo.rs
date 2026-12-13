@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use chrono::Duration;
+use chrono::TimeZone;
 
 use crate::model::{Kind, Project, Status};
 use crate::store::Store;
@@ -82,6 +83,15 @@ fn project(home: &Path, name: &str, folder: &str, days_ago: i64, items: &[Spec])
         .filter(|i| i.title.starts_with("Product images"))
     {
         i.pinned = true; // shows the pin
+    }
+    for i in p
+        .items
+        .iter_mut()
+        .filter(|i| i.title.starts_with("Upgrade to Node"))
+    {
+        // shows a reminder: tomorrow at 9:00
+        let nine = (now + Duration::days(1)).date_naive().and_hms_opt(9, 0, 0);
+        i.remind_at = nine.and_then(|t| chrono::Local.from_local_datetime(&t).earliest());
     }
     p.updated = now - Duration::days(days_ago) - Duration::seconds(20);
     p

@@ -27,6 +27,7 @@ Never point a test or a manual run at the real data folder: use `kit --demo`, or
 | `src/ui.rs` | drawing; ASCII or Unicode lines (`set_unicode`); progress bars; drawing the effects |
 | `src/anim.rs` | animations: `Effect`s with a start and a length; `App::animate_change` picks them from a before/after diff |
 | `src/cli.rs` | `kit list/add/done/...`; the operations shared with MCP; JSON shapes |
+| `src/remind.rs` | reminders: reading times (`parse_when`), sending due ones once, the `--install` timer |
 | `src/mcp.rs` | `kit mcp`: the same operations as MCP tools over stdio |
 | `src/picker.rs`, `src/textarea.rs` | the folder browser and the text fields |
 | `src/demo.rs` | the demo projects, also used by tests and screenshots |

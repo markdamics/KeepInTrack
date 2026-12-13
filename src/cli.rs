@@ -8,15 +8,17 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 
 use anyhow::{Context, Result, anyhow, bail};
+use chrono::{DateTime, Local};
 use serde_json::{Value, json};
 
 use crate::app::display_path;
-use crate::model::{Item, Kind, Project, Status, project_for_dir};
+use crate::model::{Item, Kind, Project, Status, now, project_for_dir};
+use crate::remind::{self, Due};
 use crate::store::{Store, is_conflict};
 
 pub const COMMANDS: &[&str] = &[
     "projects", "init", "list", "ls", "show", "next", "add", "done", "doing", "todo", "edit",
-    "note", "rm", "export", "mcp",
+    "note", "rm", "remind", "export", "mcp",
 ];
 
 pub const HELP: &str = "\
@@ -33,6 +35,11 @@ Commands (they act on the project of the current folder, or the one given with -
   kit edit ID [--title T] [--notes T] [--kind K] [--under ID | --top] [--pin | --unpin]
   kit note ID TEXT...                add a line to the item's notes
   kit rm ID                          delete the item and its sub-items
+  kit remind ID WHEN...              a desktop notification at WHEN: in 2h, tomorrow 9:00,
+                                     fri 14:00, 2026-12-20 14:00 (--clear removes it)
+  kit remind                         every reminder, in all projects
+  kit remind --install               send reminders even when the app is closed (a timer
+                                     runs `kit remind --check` every minute; --uninstall)
   kit export [--json]                the project as Markdown (or JSON)
   kit mcp                            serve these as tools to an agent (MCP over stdio)
 
@@ -209,6 +216,8 @@ pub struct Changes {
     pub pinned: Option<bool>,
     /// `Some(None)` moves it to the top level.
     pub under: Option<Option<u64>>,
+    /// `Some(None)` clears the reminder.
+    pub remind: Option<Option<DateTime<Local>>>,
 }
 
 pub fn edit(ctx: &mut Ctx, sel: Option<&str>, id: u64, c: &Changes) -> Result<()> {
@@ -236,6 +245,9 @@ pub fn edit(ctx: &mut Ctx, sel: Option<&str>, id: u64, c: &Changes) -> Result<()
             if let Some(pin) = c.pinned {
                 i.pinned = pin;
             }
+            if let Some(at) = c.remind {
+                i.set_reminder(at);
+            }
         });
         Ok(())
     })
@@ -255,6 +267,32 @@ pub fn note(ctx: &mut Ctx, sel: Option<&str>, id: u64, text: &str) -> Result<()>
         });
         Ok(())
     })
+}
+
+/// Marks every due reminder, in every project, as sent, and sends them. Each project is
+/// saved before its notifications go out, so a reminder is never sent twice, even with
+/// the app open at the same time.
+pub fn send_due_reminders(ctx: &mut Ctx) -> Result<Vec<Due>> {
+    let at = now();
+    let due: Vec<String> = ctx
+        .projects
+        .iter()
+        .filter(|p| remind::any_due(p, at))
+        .map(|p| p.id.clone())
+        .collect();
+    let mut sent = Vec::new();
+    for id in due {
+        // Gone since (deleted in the app): nothing to send.
+        if ctx.project_ix(Some(&id)).is_err() {
+            continue;
+        }
+        let taken = ctx.mutate(Some(&id), |p| Ok(remind::take_due(p, at)))?;
+        for d in taken {
+            remind::notify(&d)?;
+            sent.push(d);
+        }
+    }
+    Ok(sent)
 }
 
 pub fn remove(ctx: &mut Ctx, sel: Option<&str>, id: u64) -> Result<usize> {
@@ -287,6 +325,8 @@ pub fn item_json(p: &Project, i: &Item) -> Value {
         "parent": i.parent,
         "pinned": i.pinned,
         "notes": i.notes,
+        "remind_at": i.remind_at,
+        "reminded": i.reminded,
         "created": i.created,
         "updated": i.updated,
     });
@@ -338,11 +378,14 @@ fn hidden_when_open(p: &Project, i: &Item) -> bool {
 
 fn item_line(p: &Project, i: &Item, depth: usize) -> String {
     let t = p.tally_children(Some(i.id));
-    let progress = if t.total() > 0 {
+    let mut progress = if t.total() > 0 {
         format!("  {}/{}", t.done, t.total())
     } else {
         String::new()
     };
+    if let Some(m) = remind::mark(i, now()) {
+        progress.push_str(&format!("  {m}"));
+    }
     format!(
         "{:>5}  {}{} [{}] {}{}{}",
         format!("#{}", i.id),
@@ -385,6 +428,10 @@ fn print_item(p: &Project, i: &Item) {
         status.push_str("  (pinned)");
     }
     println!("{status}");
+    if let Some(t) = i.remind_at {
+        let sent = if i.reminded { "  (sent)" } else { "" };
+        println!("remind   {}{sent}", remind::long(t));
+    }
     for (k, a) in p.ancestors(i.id).iter().enumerate() {
         let lead = if k == 0 { "under" } else { "" };
         println!(
@@ -436,7 +483,18 @@ const VALUE_FLAGS: &[(&str, &str)] = &[
     ("--title", "title"),
     ("--kind", "kind"),
 ];
-const BOOL_FLAGS: &[&str] = &["json", "open", "top", "pin", "unpin", "md"];
+const BOOL_FLAGS: &[&str] = &[
+    "json",
+    "open",
+    "top",
+    "pin",
+    "unpin",
+    "md",
+    "clear",
+    "check",
+    "install",
+    "uninstall",
+];
 
 impl Args {
     fn parse(raw: &[String]) -> Result<Args> {
@@ -629,6 +687,7 @@ pub fn run(cmd: &str, raw: &[String], store: Store, cwd: PathBuf) -> Result<()> 
                 } else {
                     a.val("under").map(parse_id).transpose()?.map(Some)
                 },
+                remind: None,
             };
             edit(&mut ctx, sel, id, &changes)?;
             println!("Changed #{id}.");
@@ -646,6 +705,7 @@ pub fn run(cmd: &str, raw: &[String], store: Store, cwd: PathBuf) -> Result<()> 
                 n => println!("Deleted #{id} and {} sub-items.", n - 1),
             }
         }
+        "remind" => remind_cmd(&mut ctx, sel, &a)?,
         "export" => {
             let p = ctx.project(sel)?;
             if json {
@@ -655,6 +715,85 @@ pub fn run(cmd: &str, raw: &[String], store: Store, cwd: PathBuf) -> Result<()> 
             }
         }
         _ => bail!("unknown command '{cmd}'; see kit --help"),
+    }
+    Ok(())
+}
+
+fn remind_cmd(ctx: &mut Ctx, sel: Option<&str>, a: &Args) -> Result<()> {
+    if a.has("install") {
+        println!("{}", remind::install(ctx.store.dir())?);
+        return Ok(());
+    }
+    if a.has("uninstall") {
+        println!("{}", remind::uninstall()?);
+        return Ok(());
+    }
+    if a.has("check") {
+        for d in send_due_reminders(ctx)? {
+            println!("Sent: {}: {}", d.project, d.line());
+        }
+        return Ok(());
+    }
+    let Some(first) = a.words.first() else {
+        return print_reminders(ctx, a.has("json"));
+    };
+    let id = parse_id(first)?;
+    let at = if a.has("clear") || a.rest(1).eq_ignore_ascii_case("off") {
+        None
+    } else {
+        let when = a.rest(1);
+        if when.is_empty() {
+            bail!("when? kit remind {id} WHEN, like: {}", remind::EXAMPLES);
+        }
+        Some(remind::parse_when(&when, now()).map_err(|e| anyhow!(e))?)
+    };
+    let changes = Changes {
+        remind: Some(at),
+        ..Default::default()
+    };
+    edit(ctx, sel, id, &changes)?;
+    match at {
+        Some(t) => println!("Reminder set for #{id}: {}.", remind::long(t)),
+        None => println!("No reminder on #{id} now."),
+    }
+    Ok(())
+}
+
+/// Every reminder in every project, soonest first; done items are left out.
+fn print_reminders(ctx: &Ctx, json: bool) -> Result<()> {
+    let at = now();
+    let mut all: Vec<(&Project, &Item)> = ctx
+        .projects
+        .iter()
+        .flat_map(|p| p.items.iter().map(move |i| (p, i)))
+        .filter(|(_, i)| i.remind_at.is_some() && i.status != Status::Done)
+        .collect();
+    all.sort_by_key(|(_, i)| i.remind_at);
+    if json {
+        let v: Vec<Value> = all
+            .iter()
+            .map(|(p, i)| {
+                let mut v = item_json(p, i);
+                v["project"] = json!(p.name);
+                v
+            })
+            .collect();
+        print_json(&Value::Array(v));
+        return Ok(());
+    }
+    if all.is_empty() {
+        println!("No reminders. Set one with: kit remind ID tomorrow 9:00");
+    }
+    for (p, i) in all {
+        let mark = remind::mark(i, at).unwrap_or_default();
+        println!(
+            "{:<16} {:<20} #{} [{}] {}",
+            mark,
+            p.name,
+            i.id,
+            i.kind.tag(),
+            i.title
+        );
     }
     Ok(())
 }
@@ -742,6 +881,39 @@ mod tests {
             .map(|i| i.title.clone())
             .collect();
         assert_eq!(titles, vec!["from the app", "from the agent"]);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn reminders_go_out_once() {
+        let (mut c, root) = ctx("remind");
+        let a = add(&mut c, None, &new(Kind::Bug, "Call the bank", None)).unwrap();
+        let b = add(&mut c, None, &new(Kind::Task, "Later", None)).unwrap();
+        let soon = |mins| Changes {
+            remind: Some(Some(now() + chrono::Duration::minutes(mins))),
+            ..Default::default()
+        };
+        edit(&mut c, None, a, &soon(-1)).unwrap();
+        edit(&mut c, None, b, &soon(60)).unwrap();
+        // Another kit (the app) with the old file: its take loses to ours.
+        let mut other = Ctx::open(Store::at(root.join("data")).unwrap(), c.cwd.clone()).unwrap();
+
+        let sent = send_due_reminders(&mut c).unwrap();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].line(), "#1 [BUG] Call the bank");
+        assert!(send_due_reminders(&mut c).unwrap().is_empty());
+        // The other one reloads on the conflict and finds nothing left to send.
+        assert!(send_due_reminders(&mut other).unwrap().is_empty());
+        assert_eq!(remind::SENT.with(|s| s.borrow().len()), 1);
+
+        let p = c.project(None).unwrap();
+        assert!(get(p, a).unwrap().reminded);
+        assert_eq!(remind::mark(get(p, a).unwrap(), now()).unwrap(), "@ due");
+        assert!(
+            remind::mark(get(p, b).unwrap(), now())
+                .unwrap()
+                .starts_with("@ ")
+        );
         std::fs::remove_dir_all(root).unwrap();
     }
 

@@ -1,0 +1,30 @@
+---
+source: src/ui_tests.rs
+expression: "screen(&mut f.app, 100, 26)"
+---
++-- ~/code/acme-store -----------------------------------------------------------------------------+
+| [Acme Store]  Mobile App  Website  Home Server                           ###.........  21%  4/19 |
++----------------------------------------------------------+---------------------------------------+
+| TREE                                                     | DETAILS                               |
+|  #1 (~) [BUG] Checkout fails with an expired coupon  1/3 | [TSK]  Add a regression test          |
+|  #2 |- (x) [TSK] Reproduce with a test coupon            | ------------------------------------  |
+|  #3 |- (~) [TSK] Compare expiry in the shop's time zone  |  status   [ ] todo                    |
+|  #4 `- ( ) [TSK] Add a regression test           @ 15:30 |  id       #4                          |
+|  #5 (~) [FTR] Dark mode                              1/3 |  remind   Tue 2026-12-01 15:30        |
+|  #6 |- (x) [TSK] Define colour tokens                    |  under    #1 [BUG] Checkout fails w…  |
+|  #7 |- (~) [TSK] Theme toggle in settings                |  created  2026-11-22  9 days ago      |
+|  #8 `- ( ) [TSK] Persist the choice across sessions      |  updated  2026-12-01  just now        |
+|  #9 ( ) [FTR] Export orders to CSV                0/2  + |                                       |
+| #12 ( ) [BUG] * Product images flicker on resize     0/1 |  NOTES                                |
+| #13 `- ( ) [TSK] Debounce the resize handler             |   none yet: press e to add            |
+| #14 ( ) [CHR] Upgrade to Node 22        @ wed 09:00  1/2 |                                       |
+| #15 |- (x) [TSK] Update the CI image                     |  SIBLINGS                             |
+| #16 `- ( ) [TSK] Check changelogs for breaking changes   |   (x) 1 done  (~) 1 doing  ( ) 1 todo |
+| #17 ( ) [TSK] Update README screenshots                  |   #####...........  33%  1/3          |
+| #18 (x) [TSK] Set up CI                                  |                                       |
+| #19 ( ) [NTE] Ask Sam about the release date             |                                       |
+|                                                          |                                       |
+|                                                          |                                       |
++----------------------------------------------------------+---------------------------------------+
+| Reminder set for Tue 2026-12-01 15:30.                                                           |
++--------------------------------------------------------------------------------------------------+

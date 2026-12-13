@@ -17,7 +17,7 @@ expression: "screen(&mut f.app, 100, 26)"
 |  #9 ( ) [FTR] Export orders to CSV                0/2  + |                                       |
 | #12 ( ) [BUG] * Product images flicker on resize     0/1 |  NOTES                                |
 | #13 `- ( ) [TSK] Debounce the resize handler             |   none yet: press e to add            |
-| #14 ( ) [CHR] Upgrade to Node 22                     1/2 |                                       |
+| #14 ( ) [CHR] Upgrade to Node 22        @ wed 09:00  1/2 |                                       |
 | #15 |- (x) [TSK] Update the CI image                     |  SIBLINGS                             |
 | #16 `- ( ) [TSK] Check changelogs for breaking changes   |   (x) 1 done  (~) 1 doing  ( ) 1 todo |
 | #17 ( ) [TSK] Update README screenshots                  |   #####...........  33%  1/3          |

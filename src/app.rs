@@ -6,8 +6,9 @@ use std::path::{Path, PathBuf};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use crate::anim::{Anims, Effect};
-use crate::model::{Kind, Project, Status, canonical, project_for_dir};
+use crate::model::{Kind, Project, Status, canonical, now, project_for_dir};
 use crate::picker::{Outcome, Picker};
+use crate::remind;
 use crate::store::{Store, UiState, is_conflict};
 use crate::textarea::TextArea;
 use ratatui::style::Color;
@@ -32,6 +33,8 @@ pub enum Prompt {
         parent: Option<u64>,
         after: Option<u64>,
     },
+    /// When to send a notification about the item.
+    Remind(u64),
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -258,6 +261,62 @@ impl App {
                 self.message = Some(("Reloaded: changed outside kit.".into(), false));
                 self.anims.push(Effect::Typewriter, 220);
             }
+        }
+        self.send_reminders();
+    }
+
+    /// Sends the reminders whose time has come, in every project. Each project is saved
+    /// before its notifications go out, so with `kit remind --check` running too, only one
+    /// of them sends it.
+    fn send_reminders(&mut self) {
+        let at = now();
+        let mut sent = Vec::new();
+        for ix in 0..self.projects.len() {
+            if !remind::any_due(&self.projects[ix], at) {
+                continue;
+            }
+            let mut p = self.projects[ix].clone();
+            let due = remind::take_due(&mut p, at);
+            match self.store.save(&p) {
+                Ok(()) => {
+                    // Undoing to before this must not send them again.
+                    for u in self.undo.iter_mut().filter(|u| u.project.id == p.id) {
+                        for d in &due {
+                            let at = p.get(d.id).and_then(|i| i.remind_at);
+                            if let Some(i) = u.project.get_mut(d.id)
+                                && i.remind_at == at
+                            {
+                                i.reminded = true;
+                            }
+                        }
+                    }
+                    self.projects[ix] = p;
+                    sent.extend(due);
+                }
+                // Someone else saved it (maybe sending these): look again next time.
+                Err(e) if is_conflict(&e) => {
+                    self.reload();
+                    break;
+                }
+                Err(e) => {
+                    self.message = Some((format!("{e:#}"), true));
+                    break;
+                }
+            }
+        }
+        let failed = sent.iter().map(remind::notify).find_map(Result::err);
+        let Some(first) = sent.first() else { return };
+        let msg = match (&failed, sent.len()) {
+            (Some(e), _) => (format!("Reminder: {} ({e:#})", first.line()), true),
+            (None, 1) => (format!("Reminder: {}", first.line()), false),
+            (None, n) => (
+                format!("Reminder: {} and {} more", first.line(), n - 1),
+                false,
+            ),
+        };
+        if matches!(self.mode, Mode::Normal) || failed.is_some() {
+            self.message = Some(msg);
+            self.anims.push(Effect::Typewriter, 220);
         }
     }
 
@@ -739,6 +798,12 @@ impl App {
                 });
             }
             KeyCode::Char('t') => self.mode = Mode::ChooseType(TypeChoice::Change(id)),
+            KeyCode::Char('r') => {
+                self.mode = Mode::Input {
+                    prompt: Prompt::Remind(id),
+                    field: TextArea::new(&remind_text(&item), false),
+                };
+            }
             KeyCode::Char(' ') => self.set_status(
                 id,
                 if item.status == Status::Done {
@@ -885,7 +950,46 @@ impl App {
                     self.save();
                 }
             }
+            Prompt::Remind(id) => self.set_reminder(id, &text, prompt, field),
         }
+    }
+
+    /// Sets the reminder typed for an item; an empty line removes it.
+    fn set_reminder(&mut self, id: u64, text: &str, prompt: Prompt, field: TextArea) {
+        let Some(item) = self.project().and_then(|p| p.get(id)).cloned() else {
+            return;
+        };
+        if text == remind_text(&item) && !text.is_empty() {
+            return; // Unchanged.
+        }
+        let at = if text.is_empty() {
+            if item.remind_at.is_none() {
+                return;
+            }
+            None
+        } else {
+            match remind::parse_when(text, now()) {
+                Ok(t) => Some(t),
+                Err(msg) => {
+                    self.message = Some((msg, true));
+                    self.mode = Mode::Input { prompt, field };
+                    return;
+                }
+            }
+        };
+        let what = if at.is_some() { "set" } else { "remove" };
+        self.checkpoint(format!("{what} the reminder on '{}'", item.title));
+        if let Some(p) = self.project_mut() {
+            p.edit_item(id, |i| i.set_reminder(at));
+            self.save();
+        }
+        if self.message.is_some() {
+            return; // The save was refused; that message says why.
+        }
+        self.message = Some(match at {
+            Some(t) => (format!("Reminder set for {}.", remind::long(t)), false),
+            None => ("Reminder removed.".into(), false),
+        });
     }
 
     fn new_project_key(&mut self, key: KeyEvent, mut np: NewProject) {
@@ -1106,6 +1210,13 @@ impl App {
         }
         self.mode = Mode::Edit(edit);
     }
+}
+
+/// The item's reminder as the reminder prompt starts with it.
+fn remind_text(item: &crate::model::Item) -> String {
+    item.remind_at
+        .map(|t| t.format("%Y-%m-%d %H:%M").to_string())
+        .unwrap_or_default()
 }
 
 /// Adds the kept children of `parent` to the rows. A search shows matches inside folded

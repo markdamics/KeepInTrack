@@ -144,6 +144,25 @@ pub struct Item {
     /// Marked as important: shown with a `*`, and picked first by `kit next`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub pinned: bool,
+    /// When to send a desktop notification about it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remind_at: Option<DateTime<Local>>,
+    /// Whether the notification for `remind_at` went out.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reminded: bool,
+}
+
+impl Item {
+    /// Sets or clears the reminder; a new time will notify again.
+    pub fn set_reminder(&mut self, at: Option<DateTime<Local>>) {
+        self.remind_at = at;
+        self.reminded = false;
+    }
+
+    /// A reminder whose time has come, not sent yet, on an item that is not done.
+    pub fn reminder_due(&self, now: DateTime<Local>) -> bool {
+        self.remind_at.is_some_and(|t| t <= now) && !self.reminded && self.status != Status::Done
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -436,6 +455,8 @@ impl Project {
             updated: now,
             collapsed: false,
             pinned: false,
+            remind_at: None,
+            reminded: false,
         };
         match after.and_then(|a| self.index_of(a)) {
             Some(ix) => self.items.insert(ix + 1, item),

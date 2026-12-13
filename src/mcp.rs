@@ -12,7 +12,8 @@ use anyhow::{Result, anyhow};
 use serde_json::{Value, json};
 
 use crate::cli::{self, Changes, Ctx, NewItem};
-use crate::model::{Kind, Status};
+use crate::model::{Kind, Status, now};
+use crate::remind;
 use crate::store::Store;
 
 const INSTRUCTIONS: &str = "\
@@ -20,7 +21,8 @@ KeepInTrack (kit) is the user's to-do tree for this project: bugs, features, tas
 and notes, each with notes and sub-items, and a status of todo, doing or done. Items have \
 stable ids (#12). Use next_item to find what to work on, set an item to doing when you start \
 it and done when it is finished, add sub-items for the steps of bigger work, and add a note \
-with what you found or changed. Ask before deleting items you did not create.";
+with what you found or changed. Set remind_at on an item when the user asks to be reminded \
+about it. Ask before deleting items you did not create.";
 
 fn project_prop() -> Value {
     json!({
@@ -69,11 +71,13 @@ fn tools() -> Value {
         },
         {
             "name": "update_item",
-            "description": "Changes an item: any of status, title, notes (replaces them), kind, pinned, and parent (an id, or 0 for the top level).",
+            "description": "Changes an item: any of status, title, notes (replaces them), kind, pinned, parent (an id, or 0 for the top level), and remind_at (when the user gets a desktop notification about it).",
             "inputSchema": { "type": "object", "properties": {
                 "id": id, "status": status, "title": { "type": "string" },
                 "notes": { "type": "string" }, "kind": kind, "pinned": { "type": "boolean" },
-                "parent": { "type": "integer" }, "project": project_prop()
+                "parent": { "type": "integer" },
+                "remind_at": { "type": "string", "description": "When to notify the user: 'in 2h', 'tomorrow 9:00', 'fri 14:00', '2026-12-20 14:00', or an RFC 3339 time. An empty string removes the reminder." },
+                "project": project_prop()
             }, "required": ["id"] }
         },
         {
@@ -160,6 +164,14 @@ fn call(store: Store, cwd: PathBuf, name: &str, args: &Value) -> Result<Value> {
                     .get("parent")
                     .and_then(Value::as_u64)
                     .map(|p| (p != 0).then_some(p)),
+                remind: str_arg(args, "remind_at")
+                    .map(|s| match s.trim() {
+                        "" => Ok(None),
+                        s => remind::parse_when(s, now())
+                            .map(Some)
+                            .map_err(|e| anyhow!(e)),
+                    })
+                    .transpose()?,
             };
             cli::edit(&mut ctx, sel, id, &changes)?;
             let p = ctx.project(sel)?;
@@ -304,6 +316,12 @@ mod tests {
         assert_eq!(added["id"], 1);
         let (err, _) = call(4, "update_item", json!({"id":1,"status":"doing"}));
         assert!(!err);
+        let (err, text) = call(8, "update_item", json!({"id":1,"remind_at":"in 2h"}));
+        assert!(!err, "{text}");
+        let item: Value = serde_json::from_str(&text).unwrap();
+        assert!(item["remind_at"].is_string());
+        let (err, text) = call(9, "update_item", json!({"id":1,"remind_at":"someday"}));
+        assert!(err && text.contains("Could not read"), "{text}");
         let (_, text) = call(5, "next_item", json!({}));
         let next: Value = serde_json::from_str(&text).unwrap();
         assert_eq!(next["status"], "doing");

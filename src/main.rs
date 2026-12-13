@@ -7,6 +7,7 @@ mod demo;
 mod mcp;
 mod model;
 mod picker;
+mod remind;
 mod store;
 mod textarea;
 mod ui;

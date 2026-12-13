@@ -16,19 +16,19 @@ expression: "screen(&mut f.app, 100, 30)"
 |  #8 `- ( ) [TSK]| space            mark done / not done                        | 5 minutes ago   |
 |  #9 ( ) [FTR] Ex| w                mark doing / not doing                      |                 |
 | #12 ( ) [BUG] * | p                pin / unpin (kit next picks it first)       |                 |
-| #13 `- ( ) [TSK]| d                delete the item and its sub-items           |hat expire       |
-| #14 ( ) [CHR] Up| u                undo the last change                        |mpares dates     |
-| #15 |- (x) [TSK]| J / K            move down / up among siblings               |                 |
-| #16 `- ( ) [TSK]| > / shift+right  indent: under the item above                |                 |
-| #17 ( ) [TSK] Up| < / shift+left   outdent: next to its parent                 |                 |
-| #18 (x) [TSK] Se| /                search titles and notes (#12 finds an id)   |oing  ( ) 1 todo |
-| #19 ( ) [NTE] As| H                hide / show done items                      |3%  1/3          |
+| #13 `- ( ) [TSK]| r                remind me: a desktop notification at a time |hat expire       |
+| #14 ( ) [CHR] Up| d                delete the item and its sub-items           |mpares dates     |
+| #15 |- (x) [TSK]| u                undo the last change                        |                 |
+| #16 `- ( ) [TSK]| J / K            move down / up among siblings               |                 |
+| #17 ( ) [TSK] Up| > / shift+right  indent: under the item above                |                 |
+| #18 (x) [TSK] Se| < / shift+left   outdent: next to its parent                 |oing  ( ) 1 todo |
+| #19 ( ) [NTE] As| /                search titles and notes (#12 finds an id)   |3%  1/3          |
+|                 | H                hide / show done items                      |                 |
 |                 | tab / shift+tab  next / previous project                     |                 |
 |                 | esc              clear the search, or back to all projects   |                 |
 |                 | q / ctrl+c       quit                                        |                 |
 |                 |                                                              |                 |
 |                 +--------------------------------------------------------------+                 |
-|                                                          |                                       |
 +----------------------------------------------------------+---------------------------------------+
 | a add  s sub-item  e edit  space done  w doing  / search  H hide done  u undo  ? help  q quit    |
 +--------------------------------------------------------------------------------------------------+

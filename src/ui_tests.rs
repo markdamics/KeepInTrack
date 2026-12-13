@@ -373,3 +373,45 @@ fn off_by_default_in_tests() {
     press(&mut f.app, KeyCode::Char(' '));
     assert!(!f.app.anims.active());
 }
+
+#[test]
+#[cfg_attr(windows, ignore = "paths print with backslashes there")]
+fn reminders() {
+    let mut f = fixture("remind", "code/acme-store");
+    let id = f.app.projects[f.app.current]
+        .items
+        .iter()
+        .find(|i| i.title == "Add a regression test")
+        .unwrap()
+        .id;
+    f.app.selected = Some(id);
+    press(&mut f.app, KeyCode::Char('r'));
+    keys(&mut f.app, "someday");
+    press(&mut f.app, KeyCode::Enter); // refused: the prompt stays, with a message
+    assert!(matches!(f.app.mode, crate::app::Mode::Input { .. }));
+    for _ in 0.."someday".len() {
+        press(&mut f.app, KeyCode::Backspace);
+    }
+    keys(&mut f.app, "today 15:30");
+    insta::assert_snapshot!("remind_prompt", screen(&mut f.app, 100, 26));
+    press(&mut f.app, KeyCode::Enter);
+    insta::assert_snapshot!("remind_set", screen(&mut f.app, 100, 26));
+    press(&mut f.app, KeyCode::Char('p')); // a change to undo later
+
+    // At 15:31 the app sends it, once, and shows it.
+    crate::remind::SENT.with(|s| s.borrow_mut().clear());
+    fix_now(Local.with_ymd_and_hms(2026, 12, 1, 15, 31, 0).unwrap());
+    f.app.sync();
+    f.app.sync();
+    let sent = crate::remind::SENT.with(|s| s.borrow().clone());
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].line(), format!("#{id} [TSK] Add a regression test"));
+    insta::assert_snapshot!("remind_due", screen(&mut f.app, 100, 26));
+
+    // Undoing the pin goes back to a copy from before it was sent: it is not sent again.
+    press(&mut f.app, KeyCode::Char('u'));
+    f.app.sync();
+    let item = f.app.projects[f.app.current].get(id).unwrap();
+    assert!(!item.pinned && item.remind_at.is_some());
+    assert_eq!(crate::remind::SENT.with(|s| s.borrow().len()), 1);
+}

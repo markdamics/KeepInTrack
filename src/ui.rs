@@ -18,8 +18,9 @@ use std::cell::Cell;
 
 use crate::anim::{Effect, ease_out, hash};
 use crate::app::{App, Focus, Mode, Prompt, Row, Screen, TypeChoice, display_path};
-use crate::model::{Item, Kind, Project, Status, Tally, ago};
+use crate::model::{Item, Kind, Project, Status, Tally, ago, now};
 use crate::picker::EntryKind;
+use crate::remind;
 use crate::textarea::TextArea;
 
 const MUTED: Style = Style::new().add_modifier(Modifier::DIM);
@@ -403,6 +404,11 @@ fn draw_footer(
             let mut spans = match prompt {
                 Prompt::RenameProject => vec![Span::styled("Rename to: ", BOLD)],
                 Prompt::Search => vec![Span::styled("Search: ", BOLD)],
+                Prompt::Remind(_) => vec![
+                    Span::styled("Remind at ", BOLD),
+                    Span::styled("(in 2h, fri 9:00; empty removes)", MUTED),
+                    Span::styled(": ", BOLD),
+                ],
                 Prompt::NewItem { kind, parent, .. } => {
                     let mut s = vec![Span::styled("New ", BOLD), tag(*kind)];
                     let parent = parent.and_then(|p| app.project().and_then(|pr| pr.get(p)));
@@ -1088,6 +1094,7 @@ fn draw_project(f: &mut Frame, app: &mut App) {
             ("d", "del"),
             ("t", "type"),
             ("p", "pin"),
+            ("r", "remind"),
             ("J/K", "move"),
             ("</>", "outdent/indent"),
             ("?", "help"),
@@ -1144,10 +1151,22 @@ fn draw_tree_row(
     if item.collapsed && t.total() > 0 {
         right.push_str("  +");
     }
+    // A reminder, left of the progress: when it comes, or that it went off.
+    let reminder = remind::mark(item, now()).map(|m| {
+        let style = if m == "@ due" {
+            Style::new().fg(Color::Yellow).add_modifier(Modifier::BOLD)
+        } else {
+            MUTED
+        };
+        (m, style)
+    });
+    let rem_w = reminder
+        .as_ref()
+        .map_or(0, |(m, _)| m.width() + if right.is_empty() { 0 } else { 2 });
     let x = x0 + 1;
     let room = (max_x - x) as usize;
     let pin = if item.pinned { "* " } else { "" };
-    let fixed = id.width() + prefix.width() + 4 + 6 + pin.len() + right.width() + 2;
+    let fixed = id.width() + prefix.width() + 4 + 6 + pin.len() + right.width() + rem_w + 2;
     let title = fit(&item.title, room.saturating_sub(fixed));
 
     let icon_style = if item.status == Status::Doing {
@@ -1175,6 +1194,12 @@ fn draw_tree_row(
         buf.set_string(x0, y, " ".repeat((max_x - x0) as usize), PLAIN);
     }
     put(buf, x, y, &spans, max_x);
+    if let Some((m, s)) = reminder {
+        let rx = max_x.saturating_sub((right.width() + rem_w) as u16 + 1);
+        if rx > x {
+            put(buf, rx, y, &[Span::styled(m, style(s))], max_x);
+        }
+    }
     if !right.is_empty() {
         let right_style = if ready {
             Style::new().fg(Color::Green)
@@ -1303,6 +1328,17 @@ fn item_details(app: &App, p: &Project, item: &Item, w: usize) -> Vec<Line<'stat
             ),
         ],
     ));
+    if let Some(t) = item.remind_at {
+        let (note, s) = match remind::mark(item, now()) {
+            _ if item.reminded => ("  sent", MUTED),
+            Some(m) if m == "@ due" => ("  due", Style::new().fg(Color::Yellow)),
+            _ => ("", MUTED),
+        };
+        lines.push(field(
+            "remind",
+            vec![Span::raw(remind::long(t)), Span::styled(note, s)],
+        ));
+    }
     // The way down from the top level, one ancestor per line.
     let ancestors = p.ancestors(item.id);
     if ancestors.is_empty() {
@@ -1446,6 +1482,7 @@ fn draw_help(f: &mut Frame, screen: Screen) {
             ("space", "mark done / not done"),
             ("w", "mark doing / not doing"),
             ("p", "pin / unpin (kit next picks it first)"),
+            ("r", "remind me: a desktop notification at a time"),
             ("d", "delete the item and its sub-items"),
             ("u", "undo the last change"),
             ("J / K", "move down / up among siblings"),

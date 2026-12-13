@@ -73,6 +73,7 @@ kit
 | `Space` | mark done / not done |
 | `w` | mark doing / not doing |
 | `p` | pin / unpin |
+| `r` | remind me: a desktop notification at a time (`in 2h`, `fri 14:00`) |
 | `/` | search titles and notes (`#12` finds an item by id) |
 | `H` | hide / show done items |
 | `u` | undo the last change |
@@ -110,11 +111,29 @@ kit note 2 "only with SSO accounts"
 kit list --open                        # the tree, without finished items
 kit show 1                             # one item, its notes and sub-items
 kit next                               # what to work on next
+kit remind 2 tomorrow 9:00             # a desktop notification then
 kit export > TODO.md                   # a Markdown checklist
 ```
 
 `list`, `show`, `next`, `add` and `projects` take `--json`. See `kit --help` for the rest.
 The app picks up changes made this way within two seconds, and never overwrites them.
+
+## Reminders
+
+Press `r` on an item (or run `kit remind ID WHEN`) to get a desktop notification about it.
+Times read like `in 30m`, `in 2h`, `17:00`, `tomorrow 9am`, `fri 14:00` or
+`2026-12-20 14:00`; an empty time removes the reminder. Items with one show `@ fri 14:00`,
+and `@ due` once it has gone off; nothing is sent for items that are done.
+
+The app sends reminders while it is open. To get them when it is closed, run once:
+
+```sh
+kit remind --install      # a timer runs `kit remind --check` every minute
+kit remind --uninstall    # and removes it
+```
+
+That is a systemd user timer on Linux, a launchd agent on macOS and a scheduled task on
+Windows. `kit remind` lists every reminder in all your projects.
 
 ## With coding agents
 

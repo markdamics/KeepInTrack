@@ -15,7 +15,7 @@ expression: "screen(&mut f.app, 100, 22)"
 |  #9 ( ) [FTR] Export orders to CSV                0/2  + |  created  2026-11-19  12 days ago     |
 | #12 ( ) [BUG] * Product images flicker on resize     0/1 |  updated  2026-12-01  5 minutes ago   |
 | #13 `- ( ) [TSK] Debounce the resize handler             |                                       |
-| #14 ( ) [CHR] Upgrade to Node 22                     1/2 |  NOTES                                |
+| #14 ( ) [CHR] Upgrade to Node 22        @ wed 09:00  1/2 |  NOTES                                |
 | #16 `- ( ) [TSK] Check changelogs for breaking changes   |   Only with coupons that expire       |
 | #17 ( ) [TSK] Update README screenshots                  |   today: the check compares dates     |
 | #19 ( ) [NTE] Ask Sam about the release date             |   in UTC.                             |
