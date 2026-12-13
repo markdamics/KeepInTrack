@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 description = "A terminal to-do tree for your projects"
 license = "MIT"
+repository = "https://github.com/markdamics/KeepInTrack"
 
 [[bin]]
 name = "kit"
@@ -20,3 +21,8 @@ unicode-width = "0.2.3"
 
 [dev-dependencies]
 insta = "1.49.0"
+
+# The profile that 'dist' will build with
+[profile.dist]
+inherits = "release"
+lto = "thin"
