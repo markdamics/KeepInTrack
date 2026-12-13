@@ -51,7 +51,7 @@ fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if let Some(cmd) = args.first().filter(|a| cli::COMMANDS.contains(&a.as_str())) {
         let cwd = std::env::current_dir()?;
-        let cwd = cwd.canonicalize().unwrap_or(cwd);
+        let cwd = model::canonical(&cwd).unwrap_or(cwd);
         return cli::run(cmd, &args[1..], Store::open()?, cwd);
     }
 
@@ -91,7 +91,7 @@ fn main() -> Result<()> {
         }
         None => {
             let cwd = std::env::current_dir()?;
-            (Store::open()?, cwd.canonicalize().unwrap_or(cwd))
+            (Store::open()?, model::canonical(&cwd).unwrap_or(cwd))
         }
     };
     let mut app = App::new(store, cwd)?;

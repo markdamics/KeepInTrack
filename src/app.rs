@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use crate::anim::{Anims, Effect};
-use crate::model::{Kind, Project, Status, project_for_dir};
+use crate::model::{Kind, Project, Status, canonical, project_for_dir};
 use crate::picker::{Outcome, Picker};
 use crate::store::{Store, UiState, is_conflict};
 use crate::textarea::TextArea;
@@ -146,6 +146,7 @@ pub struct App {
 
 impl App {
     pub fn new(mut store: Store, cwd: PathBuf) -> anyhow::Result<App> {
+        let cwd = canonical(&cwd).unwrap_or(cwd);
         let (projects, problems) = store.load()?;
         let state = store.load_state();
         let mut app = App {
@@ -988,9 +989,8 @@ impl App {
             None => PathBuf::from(text),
         };
         let full = self.cwd.join(expanded);
-        let path = full
-            .canonicalize()
-            .map_err(|_| format!("No such folder: {}", display_path(&full)))?;
+        let path =
+            canonical(&full).map_err(|_| format!("No such folder: {}", display_path(&full)))?;
         if !path.is_dir() {
             return Err(format!("Not a folder: {}", display_path(&path)));
         }
@@ -1141,11 +1141,13 @@ fn walk(
     }
 }
 
-/// The last part of a typed folder, as a project name: `~/code/my-app/` gives `my-app`.
+/// The last part of a typed folder, as a project name: `~/code/my-app/` gives `my-app`
+/// (and `C:\\code\\my-app` too).
 fn folder_name(text: &str) -> String {
+    let sep = |c: char| c == '/' || c == '\\';
     text.trim()
-        .trim_end_matches('/')
-        .rsplit('/')
+        .trim_end_matches(sep)
+        .rsplit(sep)
         .next()
         .filter(|s| !s.is_empty() && *s != "~" && *s != "." && *s != "..")
         .unwrap_or_default()
@@ -1200,7 +1202,7 @@ mod tests {
         let start = root.join("start-here");
         std::fs::create_dir_all(root.join("other/web-shop")).unwrap();
         std::fs::create_dir_all(&start).unwrap();
-        let start = start.canonicalize().unwrap();
+        let start = canonical(&start).unwrap();
         let mut app = App::new(Store::at(root.join("data")).unwrap(), start.clone()).unwrap();
 
         // Opens on the folder, with the current folder and its name filled in.
@@ -1236,7 +1238,7 @@ mod tests {
         assert_eq!(app.projects[0].name, "Web Shop");
         assert_eq!(
             app.projects[0].path,
-            root.join("other/web-shop").canonicalize().unwrap()
+            canonical(&root.join("other/web-shop")).unwrap()
         );
 
         // The same folder again is refused.
@@ -1267,5 +1269,6 @@ mod tests {
         assert_eq!(folder_name("/srv/site"), "site");
         assert_eq!(folder_name("~"), "");
         assert_eq!(folder_name(".."), "");
+        assert_eq!(folder_name(r"C:\code\my-app\"), "my-app");
     }
 }

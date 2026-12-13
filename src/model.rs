@@ -514,6 +514,26 @@ fn slug(name: &str) -> String {
     }
 }
 
+/// The absolute form of a path with symlinks resolved, as projects store it. On Windows,
+/// `C:\...` rather than the `\\?\C:\...` that `canonicalize` gives, which no one would
+/// type and which would never match a folder given the usual way.
+pub fn canonical(p: &Path) -> std::io::Result<PathBuf> {
+    let c = p.canonicalize()?;
+    if cfg!(windows)
+        && let Some(plain) = strip_verbatim(&c.to_string_lossy())
+    {
+        return Ok(PathBuf::from(plain));
+    }
+    Ok(c)
+}
+
+/// `C:\...` for `\\?\C:\...`; `None` for anything else, such as a network path
+/// (`\\?\UNC\...`), which needs its prefix.
+fn strip_verbatim(s: &str) -> Option<&str> {
+    s.strip_prefix(r"\\?\")
+        .filter(|rest| rest.as_bytes().get(1) == Some(&b':'))
+}
+
 /// The project whose folder is `dir` or the closest folder above it.
 pub fn project_for_dir(projects: &[Project], dir: &Path) -> Option<usize> {
     projects
@@ -593,6 +613,16 @@ mod tests {
         assert_eq!(project_for_dir(&ps, Path::new("/home/u/code/lib")), Some(0));
         assert_eq!(project_for_dir(&ps, Path::new("/home/u/codex")), None);
         assert_eq!(project_for_dir(&ps, Path::new("/home/u")), None);
+    }
+
+    #[test]
+    fn strips_windows_verbatim_prefix() {
+        assert_eq!(
+            strip_verbatim(r"\\?\C:\Users\me\app"),
+            Some(r"C:\Users\me\app")
+        );
+        assert_eq!(strip_verbatim(r"\\?\UNC\server\share"), None);
+        assert_eq!(strip_verbatim("/home/me/app"), None);
     }
 
     #[test]

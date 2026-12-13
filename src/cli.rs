@@ -50,6 +50,8 @@ pub struct Ctx {
 
 impl Ctx {
     pub fn open(store: Store, cwd: PathBuf) -> Result<Ctx> {
+        // Resolved like project folders are, or a symlinked folder would match nothing.
+        let cwd = crate::model::canonical(&cwd).unwrap_or(cwd);
         let mut ctx = Ctx {
             store,
             projects: Vec::new(),
@@ -121,8 +123,7 @@ impl Ctx {
 
     /// Tracks a folder as a new project.
     pub fn init(&mut self, name: Option<String>, path: PathBuf) -> Result<&Project> {
-        let path = path
-            .canonicalize()
+        let path = crate::model::canonical(&path)
             .with_context(|| format!("no such folder: {}", path.display()))?;
         if let Some(p) = self.projects.iter().find(|p| p.path == path) {
             bail!("'{}' already tracks {}", p.name, display_path(&path));

@@ -34,6 +34,9 @@ fn fixture(name: &str, start: &str) -> Fixture {
     crate::ui::set_unicode(false);
     let root = std::env::temp_dir().join(format!("kit-ui-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    // Resolved, as the app resolves folders: on macOS the temp folder is behind a symlink.
+    let root = crate::model::canonical(&root).unwrap();
     let home = root.join("home");
     TEST_HOME.with(|h| *h.borrow_mut() = Some(home.clone()));
     let mut store = Store::at(root.join("data")).unwrap();

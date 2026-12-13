@@ -58,7 +58,7 @@ impl Picker {
 
     /// Shows `dir`, with "use this folder" selected.
     fn enter(&mut self, dir: &Path) {
-        self.dir = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+        self.dir = crate::model::canonical(dir).unwrap_or_else(|_| dir.to_path_buf());
         self.filter.clear();
         self.selected = 0;
         self.scroll = 0;
@@ -225,7 +225,7 @@ mod tests {
             std::fs::create_dir_all(root.join(d)).unwrap();
         }
         std::fs::write(root.join("file.txt"), "").unwrap();
-        let root = root.canonicalize().unwrap();
+        let root = crate::model::canonical(&root).unwrap();
         let mut p = Picker::new(&root);
         let names: Vec<_> = p.entries.iter().map(|e| e.name.as_str()).collect();
         assert_eq!(names, ["", "..", "Alpha", "beta", "gamma"]);
