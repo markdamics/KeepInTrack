@@ -9,6 +9,7 @@ mod model;
 mod picker;
 mod remind;
 mod store;
+mod terminal;
 mod textarea;
 mod ui;
 
@@ -17,6 +18,7 @@ mod docs;
 #[cfg(test)]
 mod ui_tests;
 
+use std::ffi::OsString;
 use std::time::Duration;
 
 use anyhow::{Result, bail};
@@ -83,6 +85,8 @@ fn main() -> Result<()> {
     ui::set_unicode(unicode);
     anim::set_enabled(animations);
 
+    // A shell opened from the app gets the real home folder, even in the demo.
+    let home = std::env::var_os("HOME");
     let (store, cwd) = match &demo {
         Some(d) => {
             // The demo's folder stands in for the home folder, so its paths read ~/code/...
@@ -98,7 +102,7 @@ fn main() -> Result<()> {
     let mut app = App::new(store, cwd)?;
 
     let mut terminal = ratatui::init();
-    let result = run(&mut terminal, &mut app);
+    let result = run(&mut terminal, &mut app, home);
     ratatui::restore();
     let saved = if demo.is_some() {
         Ok(())
@@ -117,7 +121,7 @@ const SYNC_EVERY: Duration = Duration::from_secs(2);
 /// About 30 frames a second, only while an animation runs.
 const FRAME: Duration = Duration::from_millis(33);
 
-fn run(terminal: &mut DefaultTerminal, app: &mut App) -> Result<()> {
+fn run(terminal: &mut DefaultTerminal, app: &mut App, home: Option<OsString>) -> Result<()> {
     let mut last_sync = std::time::Instant::now();
     while !app.quit {
         terminal.draw(|f| ui::draw(f, app))?;
@@ -131,6 +135,21 @@ fn run(terminal: &mut DefaultTerminal, app: &mut App) -> Result<()> {
                 && key.kind == KeyEventKind::Press
             {
                 app.on_key(key);
+                if let Some(dir) = app.open_terminal.take() {
+                    let home = home.as_deref();
+                    app.message = match terminal::open_window(&dir, home) {
+                        Some(Ok(name)) => {
+                            let at = app::display_path(&dir);
+                            Some((format!("Opened {name} in {at}"), false))
+                        }
+                        Some(Err(e)) => Some((e, true)),
+                        None => terminal::shell_here(terminal, &dir, home)
+                            .err()
+                            .map(|e| (e, true)),
+                    };
+                    // A shell in place may have run `kit` commands.
+                    app.sync();
+                }
                 last_sync = std::time::Instant::now();
             }
         } else if last_sync.elapsed() >= SYNC_EVERY {

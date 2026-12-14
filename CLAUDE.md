@@ -29,6 +29,7 @@ Never point a test or a manual run at the real data folder: use `kit --demo`, or
 | `src/cli.rs` | `kit list/add/done/...`; the operations shared with MCP; JSON shapes |
 | `src/remind.rs` | reminders: reading times (`parse_when`), sending due ones once, the `--install` timer |
 | `src/mcp.rs` | `kit mcp`: the same operations as MCP tools over stdio |
+| `src/terminal.rs` | `t` on the start screen: picks and opens a terminal window, or a shell in place |
 | `src/picker.rs`, `src/textarea.rs` | the folder browser and the text fields |
 | `src/demo.rs` | the demo projects, also used by tests and screenshots |
 | `src/ui_tests.rs` | snapshot tests of the screens (`src/snapshots/*.snap`) |

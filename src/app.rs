@@ -134,6 +134,8 @@ pub struct App {
     pub message: Option<(String, bool)>,
     pub cwd: PathBuf,
     pub quit: bool,
+    /// A folder to open a terminal in, which the main loop does (see `terminal.rs`).
+    pub open_terminal: Option<PathBuf>,
     /// Remembered between runs: selections and whether done items are hidden.
     pub state: UiState,
     /// The tree shows only items matching this (and their ancestors), when not empty.
@@ -164,6 +166,7 @@ impl App {
             message: problems.first().map(|p| (p.clone(), true)),
             cwd,
             quit: false,
+            open_terminal: None,
             state,
             filter: String::new(),
             focus: Focus::Cards,
@@ -670,6 +673,7 @@ impl App {
                 };
                 self.mode = Mode::PickFolder(Picker::new(&start), PickFor::ProjectPath);
             }
+            KeyCode::Char('t') => self.ask_terminal(),
             KeyCode::Char('x') | KeyCode::Delete => {
                 let p = &self.projects[self.current];
                 let msg = format!(
@@ -715,6 +719,7 @@ impl App {
                     self.message = Some(("Done items hidden; H shows them.".into(), false));
                 }
             }
+            KeyCode::Char('t') => self.ask_terminal(),
             KeyCode::Tab if n > 1 => self.open_project((self.current + 1) % n),
             KeyCode::BackTab if n > 1 => self.open_project((self.current + n - 1) % n),
             KeyCode::Down | KeyCode::Char('j') => self.select_row(&rows, ix.map_or(0, |i| i + 1)),
@@ -733,6 +738,17 @@ impl App {
             }
             _ if sel.is_none() => {}
             _ => self.item_key(key, sel.unwrap()),
+        }
+    }
+
+    /// Asks the main loop for a terminal in the selected project's folder.
+    fn ask_terminal(&mut self) {
+        let path = &self.projects[self.current].path;
+        if path.is_dir() {
+            self.open_terminal = Some(path.clone());
+        } else {
+            let msg = format!("No such folder: {}", display_path(path));
+            self.message = Some((msg, true));
         }
     }
 
@@ -797,7 +813,7 @@ impl App {
                     notes_scroll: 0,
                 });
             }
-            KeyCode::Char('t') => self.mode = Mode::ChooseType(TypeChoice::Change(id)),
+            KeyCode::Char('T') => self.mode = Mode::ChooseType(TypeChoice::Change(id)),
             KeyCode::Char('r') => {
                 self.mode = Mode::Input {
                     prompt: Prompt::Remind(id),
@@ -1362,6 +1378,34 @@ mod tests {
                 .unwrap_err()
                 .contains("already tracks")
         );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn t_opens_a_terminal_in_the_project_folder() {
+        let root = std::env::temp_dir().join(format!("kit-sh-{}", std::process::id()));
+        let folder = root.join("web-shop");
+        std::fs::create_dir_all(&folder).unwrap();
+        let folder = canonical(&folder).unwrap();
+        let mut app = App::new(Store::at(root.join("data")).unwrap(), root.clone()).unwrap();
+        app.projects
+            .push(Project::new("Web Shop".into(), folder.clone()));
+
+        press(&mut app, KeyCode::Char('t'));
+        assert_eq!(app.open_terminal.take(), Some(folder.clone()));
+
+        // Also from inside the project, where T changes the type instead.
+        app.open_project(0);
+        press(&mut app, KeyCode::Char('t'));
+        assert_eq!(app.open_terminal.take(), Some(folder.clone()));
+        assert!(matches!(app.mode, Mode::Normal));
+        app.screen = Screen::Overview;
+
+        // A folder that is gone says so, and opens nothing.
+        std::fs::remove_dir_all(&folder).unwrap();
+        press(&mut app, KeyCode::Char('t'));
+        assert_eq!(app.open_terminal, None);
+        assert!(matches!(&app.message, Some((m, true)) if m.starts_with("No such folder")));
         std::fs::remove_dir_all(root).unwrap();
     }
 

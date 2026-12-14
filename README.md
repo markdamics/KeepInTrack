@@ -70,12 +70,14 @@ kit
 | `Enter` / `h` `l` | fold or unfold sub-items |
 | `a` / `s` | add an item / a sub-item |
 | `e` | edit title and notes |
+| `T` | change the type |
 | `Space` | mark done / not done |
 | `w` | mark doing / not doing |
 | `p` | pin / unpin |
 | `r` | remind me: a desktop notification at a time (`in 2h`, `fri 14:00`) |
 | `/` | search titles and notes (`#12` finds an item by id) |
 | `H` | hide / show done items |
+| `t` | open a terminal in the project's folder (also on the start screen) |
 | `u` | undo the last change |
 | `J` / `K` | move down / up among siblings |
 | `>` / `<` | indent under the item above / outdent next to its parent |
@@ -85,6 +87,11 @@ kit
 
 On the start screen, `j` `k` go through the items in progress and the open bugs of every
 project, and `Enter` opens one.
+
+`t` opens a new terminal window in the project's folder: the terminal kit runs in if it
+can tell, else `$TERMINAL`, else the first one it finds installed (`KIT_TERMINAL="kitty --single-instance"` picks one, with options).
+With no desktop to open a window on, as over ssh, `t` opens your shell in place of kit
+instead, and `exit` brings you back.
 
 Every item has a number, like `#12`, that never changes. Use it to refer to the item in
 commits (`Fixes kit#12`), in commands, or when talking to an agent.
