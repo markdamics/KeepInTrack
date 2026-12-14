@@ -45,9 +45,9 @@ your own projects are never touched.
 
 | Start screen | Project view |
 |---|---|
-| ![The start screen with every project and the open bugs](docs/screenshots/start_page.png) | ![A project's tree of items and the details of the selected one](docs/screenshots/project_overview.png) |
+| ![The start screen with every project and the open bugs](docs/screenshots/start_page_0.3.1.png) | ![A project's tree of items and the details of the selected one](docs/screenshots/project_overview_0.3.1.png) |
 | **Adding an item: pick its type** | **Tracking a folder as a new project** |
-| ![Choosing the type of a new item](docs/screenshots/create_new_item.png) | ![The new project dialog](docs/screenshots/create_new_project.png) |
+| ![Choosing the type of a new item](docs/screenshots/create_new_item_0.3.1.png) | ![The new project dialog](docs/screenshots/create_new_project_0.3.1.png) |
 
 ## Use
 
